@@ -1,0 +1,27 @@
+# Default QuantConfig for crypto perpetual futures
+backtest:
+  asset_class: crypto_perp
+  market_fill_mode: next_open
+  commission_pct_buy: 0.0004
+  commission_pct_sell: 0.0004
+  slippage_bps_buy: 3.0
+  slippage_bps_sell: 3.0
+  leverage: 1.0
+  allow_short: true
+  allow_fractional_shares: true
+  daily_funding_rate: 0.0003
+  interval: "4h"
+  bars_per_year: 2190
+  bars_per_day: 6
+
+risk:
+  max_leverage: 3.0
+  max_position_weight: 0.25
+  max_drawdown_pct: 0.15
+  max_daily_loss_pct: 0.05
+  max_positions: 50
+
+research:
+  n_wfo_folds: 5
+  n_permutations: 1000
+  significance_level: 0.05

@@ -1,0 +1,58 @@
+"""Performance analysis module — unified metrics API."""
+
+from .factor_attribution import (
+    factor_regression,
+    rolling_factor_regression,
+    build_crypto_factors,
+    FactorExposure,
+    AttributionReport,
+)
+from .performance import (
+    PerformanceAnalyzer,
+    analyze_trades,
+    annual_return,
+    annual_volatility,
+    calmar_ratio,
+    conditional_var,
+    deflated_sharpe_ratio,
+    max_drawdown,
+    max_drawdown_duration,
+    omega_ratio,
+    profit_factor,
+    sharpe_ratio,
+    sortino_ratio,
+    tail_ratio,
+    total_return,
+    value_at_risk,
+    win_rate,
+    kelly_fraction,
+    information_ratio,
+)
+
+__all__ = [
+    "PerformanceAnalyzer",
+    "analyze_trades",
+    "annual_return",
+    "annual_volatility",
+    "calmar_ratio",
+    "conditional_var",
+    "deflated_sharpe_ratio",
+    "max_drawdown",
+    "max_drawdown_duration",
+    "omega_ratio",
+    "profit_factor",
+    "sharpe_ratio",
+    "sortino_ratio",
+    "tail_ratio",
+    "total_return",
+    "value_at_risk",
+    "win_rate",
+    "kelly_fraction",
+    "information_ratio",
+    # factor attribution
+    "factor_regression",
+    "rolling_factor_regression",
+    "build_crypto_factors",
+    "FactorExposure",
+    "AttributionReport",
+]

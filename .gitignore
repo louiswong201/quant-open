@@ -1,0 +1,68 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+wheels/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Testing / coverage
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+
+# Rust build artifacts
+rust/target/
+
+# Data files (download separately)
+data/**/*.csv
+data/**/*.parquet
+data/**/*.arrow
+data/**/*.bin
+
+# SQLite databases
+*.db
+*.db-shm
+*.db-wal
+
+# Logs
+*.log
+logs/
+
+# Generated outputs
+output/
+results/
+reports/
+catboost_info/
+*.xlsx
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Cursor
+.cursorignore
+.cursorindexingignore
