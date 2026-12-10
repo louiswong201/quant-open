@@ -19,7 +19,9 @@ from quant_framework.strategy.ma_strategy import MovingAverageStrategy
 class TestBacktestConfig:
     def test_defaults(self):
         cfg = BacktestConfig()
-        assert cfg.commission_pct_buy == 0.001
+        assert cfg.asset_class == "crypto_perp"
+        assert cfg.maker_ratio == 0.0
+        assert cfg.commission_pct_buy == cfg.effective_commission_pct_buy == 0.0005
         assert cfg.slippage_bps_buy == 0.0
 
     def test_conservative(self):

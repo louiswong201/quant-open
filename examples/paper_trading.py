@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -79,6 +80,9 @@ def parse_args() -> argparse.Namespace:
                    help="yfinance poll interval (seconds)")
     p.add_argument("--dashboard-port", type=int, default=8050,
                    help="Dashboard web server port")
+    p.add_argument("--dashboard-host", type=str, default="127.0.0.1",
+                   help="Dashboard bind address; other than localhost requires "
+                        "QF_DASHBOARD_PASSWORD (HTTP basic auth, user 'admin')")
     p.add_argument("--health-port", type=int, default=8080,
                    help="Health/metrics HTTP port (<=0 disables)")
     p.add_argument("--no-dashboard", action="store_true",
@@ -294,9 +298,10 @@ def main() -> None:
             )
 
             dash_thread = run_dashboard_thread(
-                app, host="0.0.0.0", port=args.dashboard_port
+                app, host=args.dashboard_host, port=args.dashboard_port,
+                password=os.environ.get("QF_DASHBOARD_PASSWORD") or None,
             )
-            logger.info("Dashboard started at http://localhost:%d", args.dashboard_port)
+            logger.info("Dashboard started at http://%s:%d", args.dashboard_host, args.dashboard_port)
         except ImportError as e:
             logger.warning("Dashboard not available: %s", e)
             logger.warning("Install with: pip install dash plotly")

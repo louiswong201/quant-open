@@ -27,12 +27,60 @@ import numpy as np
 import pandas as pd
 
 from .config import BacktestConfig
-from .fill_simulator import CostModelFillSimulator, _compute_market_impact
+from .fill_simulator import CostModelFillSimulator, _compute_market_impact, exit_reference_price
 from .portfolio import PortfolioTracker
 from .portfolio_construction import PortfolioConstructor
 from .protocols import BarData, Fill, Order, OrderSide, OrderStatus, OrderType
 
 logger = logging.getLogger(__name__)
+
+
+def _utc_timestamps(df: pd.DataFrame) -> Optional[pd.DatetimeIndex]:
+    if "date" in df.columns:
+        return pd.DatetimeIndex(pd.to_datetime(df["date"], utc=True))
+    if isinstance(df.index, pd.DatetimeIndex):
+        return df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
+    return None
+
+
+def _align_on_timestamps(
+    data_dict: Dict[str, pd.DataFrame],
+) -> Tuple[Dict[str, pd.DataFrame], List[Any]]:
+    """Inner-join symbols on UTC timestamps (``date`` column or DatetimeIndex).
+
+    Returns the aligned frames (RangeIndex, original columns) and the bar
+    dates.  Frames without timestamps are used row by row and must then all
+    have the same length.
+    """
+    stamps = {sym: _utc_timestamps(df) for sym, df in data_dict.items()}
+    if any(ts is None for ts in stamps.values()):
+        lengths = {len(df) for df in data_dict.values()}
+        if len(lengths) > 1:
+            raise ValueError(
+                "Multi-symbol data without a 'date' column or DatetimeIndex cannot be "
+                "aligned by timestamp; the frames must have equal lengths"
+            )
+        return dict(data_dict), list(range(lengths.pop()))
+    if len(data_dict) == 1:
+        return dict(data_dict), list(next(iter(stamps.values())))
+
+    common: Optional[pd.DatetimeIndex] = None
+    for ts in stamps.values():
+        common = ts.unique() if common is None else common.intersection(ts.unique())
+    common = common.sort_values()
+    if len(common) == 0:
+        raise ValueError("No common timestamps across symbols")
+
+    aligned = {}
+    for sym, df in data_dict.items():
+        ts = stamps[sym]
+        keep = ~ts.duplicated(keep="last")
+        frame = df.loc[keep].copy()
+        frame.index = ts[keep]
+        frame = frame.sort_index().reindex(common).reset_index(drop=True)
+        frame.attrs = {**df.attrs, "symbol": sym}
+        aligned[sym] = frame
+    return aligned, list(common)
 
 
 # ---------------------------------------------------------------------------
@@ -137,16 +185,13 @@ class UnifiedEngine:
         else:
             data_dict = data
 
-        # Align dates across symbols
-        symbols = list(data_dict.keys())
-        n_symbols = len(symbols)
-
-        if n_symbols == 0:
+        if not data_dict:
             raise ValueError("No data provided")
 
-        # Use first symbol's index as reference
-        ref_df = data_dict[symbols[0]]
-        n_bars = len(ref_df)
+        data_dict, dates_list = _align_on_timestamps(data_dict)
+        symbols = list(data_dict.keys())
+        n_symbols = len(symbols)
+        n_bars = len(dates_list)
         if n_bars < 2:
             raise ValueError("Insufficient data (need >= 2 bars)")
 
@@ -187,8 +232,6 @@ class UnifiedEngine:
         # Pending signals for next-open execution
         pending_signals: List[Dict[str, Any]] = []
 
-        dates_list = ref_df.index.tolist() if hasattr(ref_df.index, 'tolist') else list(range(n_bars))
-
         # Build full-series BarData objects (used by portfolio.process_bar_costs)
         full_bar_data: Dict[str, BarData] = {}
         for sym in symbols:
@@ -203,36 +246,29 @@ class UnifiedEngine:
             )
 
         for i in range(n_bars):
-            current_date = dates_list[i] if i < len(dates_list) else i
+            current_date = dates_list[i]
             current_prices = {}
 
             for sym in symbols:
                 current_prices[sym] = float(arrays_by_symbol[sym]['close'][i])
 
-            # Helper: create single-bar BarData for fill simulation
-            def _bar_at(sym: str) -> BarData:
-                arrs = arrays_by_symbol[sym]
-                return BarData(
-                    open=float(arrs.get('open', arrs['close'])[i]),
-                    high=float(arrs.get('high', arrs['close'])[i]),
-                    low=float(arrs.get('low', arrs['close'])[i]),
-                    close=float(arrs['close'][i]),
-                    volume=float(arrs.get('volume', np.zeros(1))[min(i, len(arrs.get('volume', [0]))-1)]),
-                    rolling_vol=float(arrs.get('rolling_vol', np.full(1, 0.02))[min(i, len(arrs.get('rolling_vol', [0.02]))-1)]),
-                )
-
             # --- Step 1: Execute pending signals (next-open mode) ---
+            # Fills at the open only know the open and the previous bars.
             if use_next_open and pending_signals and i > 0:
+                open_prices = {
+                    sym: float(arrays_by_symbol[sym].get('open', arrays_by_symbol[sym]['close'])[i])
+                    for sym in symbols
+                }
                 for sig in pending_signals:
                     sym = sig.get('symbol', symbols[0])
                     if sym not in arrays_by_symbol:
                         continue
-                    bd = _bar_at(sym)
+                    bd = self._bar_at(arrays_by_symbol[sym], i, i - 1)
                     exec_price = bd.open  # Execute at open
 
                     # Risk check
                     risk_ok = self._check_risk(
-                        sig, portfolio, current_prices, initial_capital
+                        sig, portfolio, open_prices, initial_capital
                     )
                     if not risk_ok:
                         blocked_count += 1
@@ -241,7 +277,8 @@ class UnifiedEngine:
 
                     # Execute fill
                     fill = self._execute_fill(
-                        sig, exec_price, bd, fill_sim, portfolio
+                        sig, exec_price, bd, fill_sim, portfolio,
+                        bar_index=i, date=current_date,
                     )
                     if fill is not None:
                         portfolio.apply_fill(fill)
@@ -259,13 +296,15 @@ class UnifiedEngine:
                 current_prices, i, current_date, full_bar_data
             )
 
-            # Execute auto-close signals (stop-loss, liquidation, etc.)
+            # Execute auto-close signals at their trigger level (or the open on a gap)
             for ac_sig in auto_closes:
                 sym = ac_sig.get('symbol')
                 if sym and sym in arrays_by_symbol:
-                    bd = _bar_at(sym)
+                    bd = self._bar_at(arrays_by_symbol[sym], i, max(i - 1, 0))
                     ac_fill = self._execute_fill(
-                        ac_sig, bd.close, bd, fill_sim, portfolio
+                        ac_sig, exit_reference_price(ac_sig, bd.close, self._config),
+                        bd, fill_sim, portfolio, bar_index=i, date=current_date,
+                        is_liquidation=(ac_sig.get('reason') == 'liquidation'),
                     )
                     if ac_fill is not None:
                         portfolio.apply_fill(ac_fill)
@@ -313,7 +352,13 @@ class UnifiedEngine:
 
                 # Auto-size if no shares specified
                 if not sig.get('shares') and action in ('buy', 'sell'):
-                    sig = self._auto_size(sig, portfolio, current_prices)
+                    weight = None
+                    if pc is not None and sym in arrays_by_symbol:
+                        fraction = (self._config.default_position_fraction
+                                    if self._config.auto_position_sizing
+                                    else self._config.position_fraction)
+                        weight = float(pc_weights[symbols.index(sym)]) * fraction
+                    sig = self._auto_size({**sig, 'symbol': sym}, portfolio, current_prices, weight)
 
                 if use_next_open:
                     # Queue for next bar execution
@@ -321,7 +366,7 @@ class UnifiedEngine:
                 else:
                     # Execute immediately at close
                     if sym in arrays_by_symbol:
-                        bd = _bar_at(sym)
+                        bd = self._bar_at(arrays_by_symbol[sym], i, i)
                         risk_ok = self._check_risk(
                             sig, portfolio, current_prices, initial_capital
                         )
@@ -331,7 +376,8 @@ class UnifiedEngine:
                             continue
 
                         fill = self._execute_fill(
-                            sig, bd.close, bd, fill_sim, portfolio
+                            sig, bd.close, bd, fill_sim, portfolio,
+                            bar_index=i, date=current_date,
                         )
                         if fill is not None:
                             portfolio.apply_fill(fill)
@@ -439,6 +485,20 @@ class UnifiedEngine:
             result[sym] = arrs
         return result
 
+    @staticmethod
+    def _bar_at(arrs: Dict[str, np.ndarray], i: int, info_index: int) -> BarData:
+        """Bar ``i`` prices; volume and rolling vol as of bar ``info_index``."""
+        close = arrs['close']
+        volume = arrs.get('volume')
+        return BarData(
+            open=float(arrs.get('open', close)[i]),
+            high=float(arrs.get('high', close)[i]),
+            low=float(arrs.get('low', close)[i]),
+            close=float(close[i]),
+            volume=float(volume[info_index]) if volume is not None else 0.0,
+            rolling_vol=float(arrs['rolling_vol'][info_index]),
+        )
+
     def _get_signals(
         self,
         strategy: Any,
@@ -449,8 +509,14 @@ class UnifiedEngine:
         current_date: Any,
         current_prices: Dict[str, float],
     ) -> List[Dict[str, Any]]:
-        """Generate signals from strategy, trying fast path first."""
-        signals = []
+        """Generate signals from strategy, trying fast path first.
+
+        Without a fast path, a multi-symbol run calls ``on_bar`` once with a
+        ``Dict[symbol, DataFrame]`` of histories (the BaseStrategy contract,
+        as in BacktestEngine's DataManager mode), so cross-asset strategies
+        see the whole universe.
+        """
+        signals: List[Dict[str, Any]] = []
 
         # Try multi-symbol fast path
         if len(symbols) > 1 and hasattr(strategy, 'on_bar_fast_multi'):
@@ -461,81 +527,59 @@ class UnifiedEngine:
                 return self._normalize_signals(result)
 
         # Try single-symbol fast path
+        slow = False
         for sym in symbols:
-            arrs = arrays_by_symbol[sym]
-            arrs_with_sym = dict(arrs)
-            arrs_with_sym['symbol'] = sym
-
+            result = None
             if hasattr(strategy, 'on_bar_fast'):
+                arrs_with_sym = dict(arrays_by_symbol[sym])
+                arrs_with_sym['symbol'] = sym
                 result = strategy.on_bar_fast(arrs_with_sym, i, current_date, current_prices)
-                if result is not None:
-                    signals.extend(self._normalize_signals(result))
-                    continue
+            if result is None:
+                slow = True
+            else:
+                signals.extend(self._normalize_signals(result, default_symbol=sym))
 
-            # Fallback to DataFrame path
-            df = data_dict[sym]
-            result = strategy.on_bar(df.iloc[:i + 1], current_date, current_prices)
-            signals.extend(self._normalize_signals(result))
-
-        return signals
+        if not slow:
+            return signals
+        if len(symbols) == 1:
+            sym = symbols[0]
+            result = strategy.on_bar(data_dict[sym].iloc[:i + 1], current_date, current_prices)
+            return signals + self._normalize_signals(result, default_symbol=sym)
+        history = {sym: data_dict[sym].iloc[:i + 1] for sym in symbols}
+        result = strategy.on_bar(history, current_date, current_prices)
+        return signals + self._normalize_signals(result)
 
     def _normalize_signals(
-        self, raw: Union[None, Dict, List[Dict]]
+        self, raw: Union[None, Dict, List[Dict]], default_symbol: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Normalize strategy output to list of signal dicts."""
         if raw is None:
             return []
         if isinstance(raw, dict):
             raw = [raw]
-        return [s for s in raw if isinstance(s, dict) and s.get('action') not in (None, 'hold')]
+        out = [s for s in raw if isinstance(s, dict) and s.get('action') not in (None, 'hold')]
+        if default_symbol is not None:
+            out = [s if s.get('symbol') else {**s, 'symbol': default_symbol} for s in out]
+        return out
 
     def _auto_size(
         self,
         signal: Dict[str, Any],
         portfolio: PortfolioTracker,
         current_prices: Dict[str, float],
+        weight: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Compute position size — single source of truth (engine, not strategy)."""
+        """Compute position size — single source of truth (engine, not strategy).
+
+        Delegates to ``PortfolioTracker.size_signal`` (shared with
+        BacktestEngine); ``weight`` overrides the configured position fraction.
+        """
         sym = signal.get('symbol', '')
         action = signal.get('action', '')
-        price = current_prices.get(sym, 0.0)
-
-        if price <= 0:
+        if action not in ('buy', 'sell'):
             return signal
-
-        nav = portfolio.portfolio_value
-        if nav <= 0:
-            return signal
-
-        cfg = self._config
-        fraction = cfg.default_position_fraction if cfg.auto_position_sizing else cfg.position_fraction
-        leverage = cfg.leverage
-
-        if action == 'buy':
-            available = nav * fraction * leverage
-            shares = available / price
-            if not cfg.allow_fractional_shares:
-                shares = int(shares)
-            shares = max(0, shares)
-        elif action == 'sell':
-            pos = portfolio._positions.get(sym, 0)
-            if pos > 0:
-                # Close existing long
-                shares = abs(pos)
-            elif cfg.allow_short:
-                # Open short
-                available = nav * fraction * leverage
-                shares = available / price
-                if not cfg.allow_fractional_shares:
-                    shares = int(shares)
-                shares = max(0, shares)
-            else:
-                shares = 0
-        else:
-            return signal
-
         result = dict(signal)
-        result['shares'] = shares
+        result['shares'] = portfolio.size_signal(action, sym, current_prices.get(sym, 0.0), weight)
         return result
 
     def _check_risk(
@@ -611,8 +655,15 @@ class UnifiedEngine:
         bar_data: BarData,
         fill_sim: CostModelFillSimulator,
         portfolio: PortfolioTracker,
+        bar_index: int = 0,
+        date: Any = None,
+        is_liquidation: bool = False,
     ) -> Optional[Fill]:
-        """Execute a fill using the unified cost model."""
+        """Execute a fill using the unified cost model.
+
+        ``date`` defaults to the wall clock (live ``step``); backtests pass the
+        bar's timestamp.
+        """
         sym = signal.get('symbol', '')
         action = signal.get('action', '')
         shares = float(signal.get('shares', 0))
@@ -637,7 +688,7 @@ class UnifiedEngine:
         vol = float(bar_data.volume) if np.isscalar(bar_data.volume) else float(bar_data.volume)
         rvol = float(bar_data.rolling_vol) if np.isscalar(bar_data.rolling_vol) else float(bar_data.rolling_vol)
         impact_price = _compute_market_impact(
-            exec_price, side, int(shares),
+            exec_price, side, shares,
             vol, rvol,
             self._config,
         )
@@ -647,19 +698,29 @@ class UnifiedEngine:
         else:
             fill_price = self._config.fill_price_sell(impact_price)
 
+        if is_liquidation:
+            penalty = self._config.liquidation_penalty_bps / 10_000.0
+            fill_price *= (1.0 + penalty) if side == OrderSide.BUY else (1.0 - penalty)
+
         commission = (self._config.commission_buy(fill_price * shares)
                       if side == OrderSide.BUY
                       else self._config.commission_sell(fill_price * shares))
 
+        if date is None:
+            date = pd.Timestamp.now()
+        reason = signal.get('reason')
+        order_id = (f"auto_{reason}_{bar_index}_{sym}" if reason
+                    else f"unified_{sym}_{action}_{bar_index}")
+
         # Build fill object
         order = Order(
-            order_id=f"unified_{sym}_{action}",
+            order_id=order_id,
             side=side,
             symbol=sym,
             shares=int(shares) if not self._config.allow_fractional_shares else shares,
             order_type=OrderType.MARKET,
-            submitted_bar=0,
-            submitted_date=None,
+            submitted_bar=bar_index,
+            submitted_date=date,
         )
         order.status = OrderStatus.FILLED
 
@@ -668,8 +729,8 @@ class UnifiedEngine:
             exec_price=fill_price,
             exec_shares=shares,
             commission=commission,
-            bar_index=0,
-            date=pd.Timestamp.now(),
+            bar_index=bar_index,
+            date=date,
         )
 
     def _build_result(
@@ -687,11 +748,11 @@ class UnifiedEngine:
         dr = portfolio._daily_returns[:n_bars]
         cr = portfolio._cumulative_returns[:n_bars]
 
-        # Compute Sharpe
-        valid_returns = dr[np.isfinite(dr) & (dr != 0)]
-        if len(valid_returns) > 1:
-            sharpe = float(np.mean(valid_returns) / np.std(valid_returns, ddof=1)
-                          * np.sqrt(self._config.bars_per_year))
+        # Compute Sharpe over every bar: flat bars are part of the return series
+        valid_returns = dr[np.isfinite(dr)]
+        sd = float(np.std(valid_returns, ddof=1)) if len(valid_returns) > 1 else 0.0
+        if sd > 1e-15:
+            sharpe = float(np.mean(valid_returns) / sd * np.sqrt(self._config.bars_per_year))
         else:
             sharpe = 0.0
 

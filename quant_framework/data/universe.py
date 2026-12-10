@@ -13,6 +13,8 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from .universe_manager import naive_utc
+
 logger = logging.getLogger(__name__)
 
 # Known crypto delistings (can be extended via JSON file)
@@ -51,11 +53,15 @@ class CryptoUniverse:
                 self._delisted.update(extra)
 
     def get_universe(self, as_of_date: str) -> List[str]:
-        """Return symbols that were actively traded on as_of_date."""
-        dt = pd.Timestamp(as_of_date)
+        """Return the registry's (eventually delisted) symbols still trading on as_of_date.
+
+        Only covers the delisting registry, not the full tradeable universe;
+        use ``is_delisted`` to filter an arbitrary symbol list.
+        """
+        dt = naive_utc(as_of_date)
         active = []
         for sym, info in self._delisted.items():
-            if pd.Timestamp(info["delist_date"]) > dt:
+            if naive_utc(info["delist_date"]) > dt:
                 active.append(sym)
         return active
 
@@ -64,7 +70,7 @@ class CryptoUniverse:
         info = self._delisted.get(symbol.upper())
         if info is None:
             return False
-        return pd.Timestamp(date) >= pd.Timestamp(info["delist_date"])
+        return naive_utc(date) >= naive_utc(info["delist_date"])
 
     def get_delist_info(self, symbol: str) -> Optional[dict]:
         return self._delisted.get(symbol.upper())

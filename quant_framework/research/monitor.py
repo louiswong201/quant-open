@@ -118,8 +118,9 @@ def compute_health_metrics(
     try:
         ret, dd, nt, equity, fpos, _ = eval_kernel_detailed(
             strategy, params, c, o, h, l,
-            co["sb"], co["ss"], co["cm"], co["lev"], co["dc"],
-            co["sl"], co["pfrac"], co["sl_slip"],
+            sb=co["sb"], ss=co["ss"], cm=co["cm"], lev=co["lev"], dc=co["dc"],
+            dc_short=co["dc_short"], sl=co["sl"], pfrac=co["pfrac"],
+            sl_slip=co["sl_slip"],
         )
     except Exception as exc:
         _log.warning("Health eval failed for %s: %s", strategy, exc)
@@ -321,8 +322,9 @@ def performance_attribution(
     try:
         ret, dd, nt, equity, _, _ = eval_kernel_detailed(
             strategy, params, c, o, h, l,
-            co["sb"], co["ss"], co["cm"], co["lev"], co["dc"],
-            co["sl"], co["pfrac"], co["sl_slip"],
+            sb=co["sb"], ss=co["ss"], cm=co["cm"], lev=co["lev"], dc=co["dc"],
+            dc_short=co["dc_short"], sl=co["sl"], pfrac=co["pfrac"],
+            sl_slip=co["sl_slip"],
         )
     except Exception:
         return {
@@ -355,7 +357,7 @@ def performance_attribution(
         if strategy in mini_result:
             best_ret = mini_result[strategy].get("ret", 0)
             if isinstance(best_ret, (int, float)):
-                param_factor = best_ret - strategy_ret
+                param_factor = best_ret / 100.0 - strategy_ret
     except Exception:
         pass
 

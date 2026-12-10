@@ -21,12 +21,24 @@ run_kernel_detailed(name, params, c, o, h, l, config) -> DetailedKernelResult
     Run a kernel and return rich results with equity curve and risk metrics.
 eval_kernel, eval_kernel_detailed, eval_kernel_precomp
     Low-level dispatch to Rust kernels.
+eval_kernel_targets, eval_kernel_target
+    Target positions decided at each bar's close (held from the next open);
+    the value live trading must act on.
 eval_kernel_position, eval_kernel_position_array, eval_kernel_position_series
-    Position extraction helpers.
+    Executed positions (one bar behind the targets).
+KERNEL_PARAM_NAMES : dict[str, tuple[str, ...]]
+    Parameter names of each kernel, in kernel argument order.
+resolve_kernel_params(name, params=None, defaults=None) -> tuple
+    Validated kernel tuple from defaults, a tuple/list or a name-keyed dict.
 scan_all_kernels(c, o, h, l, config, ...) -> dict[str, dict]
     Rust-parallel 18-strategy parameter grid scan.
 config_to_kernel_costs
     Re-exported from kernel_common.
+
+Every function here runs the single coupled Rust kernel of a strategy, so
+returns, equity curves, positions, targets and scans always agree.  Cost
+arguments after ``dc`` (``dc_short``, ``sl``, ``pfrac``, ``sl_slip``) are
+keyword-only.
 """
 
 from __future__ import annotations
@@ -63,6 +75,7 @@ _qc = _import_quant_core()
 if _qc is not None:
     _rust_eval_kernel = _qc.eval_kernel
     _rust_generate_signals = getattr(_qc, 'generate_signals_v2', None)
+    _rust_generate_targets = getattr(_qc, 'generate_signals', None)
     _rust_execute_detailed = getattr(_qc, 'execute_signals_detailed_py', None)
     _rust_eval_kernel_detailed = getattr(_qc, 'eval_kernel_detailed_py', None)
     _rust_scan_strategy = getattr(_qc, 'scan_strategy_py', None)
@@ -113,6 +126,43 @@ KERNEL_NAMES: List[str] = [
 
 # Backward-compat: maps name -> name (previously mapped to Python kernel fns).
 KERNEL_REGISTRY: Dict[str, str] = {n: n for n in KERNEL_NAMES}
+
+KERNEL_PARAM_NAMES: Dict[str, Tuple[str, ...]] = (
+    {n: tuple(_qc.kernel_param_names(n)) for n in KERNEL_NAMES} if _USE_RUST else {}
+)
+
+# Other dict keys accepted for a kernel parameter: the strategy registry's labels
+# and the keys earlier KernelAdapter versions mapped onto the same slot.  The
+# registry and docs label MomBreak's ATR period / ATR trail slots hold_p and
+# exit_mult.
+KERNEL_PARAM_ALIASES: Dict[str, Dict[str, str]] = {
+    "MA": {"ma_short": "short", "ma_long": "long"},
+    "RSI": {"rsi_period": "period", "os": "oversold", "ob": "overbought"},
+    "MACD": {},
+    "Drift": {"threshold": "drift_threshold", "hold_p": "hold_period"},
+    "RAMOM": {"mom_p": "mom_period", "vol_p": "vol_period"},
+    "Turtle": {"entry_p": "entry_period", "exit_p": "exit_period", "atr_p": "atr_period"},
+    "Bollinger": {"bb_period": "period", "bb_std": "num_std"},
+    "Keltner": {"ema_p": "ema_period", "atr_p": "atr_period"},
+    "MultiFactor": {"rsi_p": "rsi_period", "mom_p": "mom_period", "vol_p": "vol_period",
+                    "long_thr": "long_thresh", "short_thr": "short_thresh"},
+    "VolRegime": {"atr_p": "atr_period", "vol_thr": "vol_threshold",
+                  "rsi_os": "rsi_oversold", "rsi_ob": "rsi_overbought"},
+    "MESA": {},
+    "KAMA": {"period": "er_period", "atr_p": "atr_period"},
+    "Donchian": {"entry_p": "entry_period", "atr_p": "atr_period"},
+    "ZScore": {"size_z": "stop_z"},
+    "MomBreak": {"high_period": "period", "proximity_pct": "proximity",
+                 "hold_p": "atr_period", "hold_period": "atr_period",
+                 "exit_mult": "atr_trail", "exit_m": "atr_trail"},
+    "RegimeEMA": {"atr_p": "atr_period", "vol_period": "atr_period", "vol_thr": "vol_threshold",
+                  "ema_fast": "fast_ema", "ema_slow": "slow_ema"},
+    "DualMom": {"fast_lb": "fast_lookback", "slow_lb": "slow_lookback",
+                "abs_period": "fast_lookback", "rel_period": "slow_lookback"},
+    "Consensus": {"rsi_p": "rsi_period", "mom_lb": "mom_lookback",
+                  "rsi_os": "rsi_oversold", "rsi_ob": "rsi_overbought",
+                  "vote_thr": "vote_threshold", "min_votes": "vote_threshold"},
+}
 
 INDICATOR_DEPS: Dict[str, frozenset] = {
     "MA":          frozenset({"mas"}),
@@ -227,45 +277,49 @@ class DetailedKernelResult:
 #  Single-kernel dispatch — Rust only
 # =====================================================================
 
-def eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+def _ohlc(c, o, h, l):
+    return tuple(np.ascontiguousarray(a, dtype=np.float64) for a in (c, o, h, l))
+
+
+def eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
     """Dispatch to the Rust kernel.
 
-    Returns (ret_pct, max_dd_pct, n_trades).
+    Returns (ret_pct, max_dd_pct, n_trades).  Invalid parameters or inputs
+    raise ValueError.
     """
     if params is None:
         return (0.0, 0.0, 0)
     if not _USE_RUST:
         raise RuntimeError(_RUST_REQUIRED_MSG)
     return _rust_eval_kernel(
-        name, list(float(v) for v in params), c, o, h, l,
-        sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
+        name, [float(v) for v in params], *_ohlc(c, o, h, l), sb, ss, cm, lev, dc,
+        dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip,
     )
 
 
-def eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
-    """Dispatch to Rust equity-tracking kernel.
+def eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+    """Run the Rust kernel once and return its full path.
 
-    Returns (ret, dd, nt, equity, final_pos, pos_arr).
+    Returns (ret, dd, nt, equity, final_pos, pos_arr).  All values come from
+    the same run as ``eval_kernel``: ``equity[i]`` is marked at bar i's close,
+    ``equity[-1] == 1 + ret / 100`` (after closing at the last bar), and
+    ``pos_arr[i]`` is the executed position after bar i.
     """
     if params is None:
         n = len(c)
         return (0.0, 0.0, 0, np.ones(n, dtype=np.float64), 0, np.zeros(n, dtype=np.int64))
     if not _USE_RUST:
         raise RuntimeError(_RUST_REQUIRED_MSG)
-    _c = np.ascontiguousarray(c, dtype=np.float64)
-    _o = np.ascontiguousarray(o, dtype=np.float64)
-    _h = np.ascontiguousarray(h, dtype=np.float64)
-    _l = np.ascontiguousarray(l, dtype=np.float64)
     ret, mdd, nt, eq_arr, pos_arr = _rust_eval_kernel_detailed(
-        name, [float(v) for v in params], _c, _o, _h, _l,
-        sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
+        name, [float(v) for v in params], *_ohlc(c, o, h, l), sb, ss, cm, lev, dc,
+        dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip,
     )
     pos_arr_64 = pos_arr.astype(np.int64)
     fpos = int(pos_arr_64[-1]) if len(pos_arr_64) > 0 else 0
     return (ret, mdd, nt, eq_arr, fpos, pos_arr_64)
 
 
-def eval_kernel_precomp(name, params, c, o, h, l,
+def eval_kernel_precomp(name, params, c, o, h, l, *,
                         mas=None, emas=None, rsis=None,
                         sb=0.0, ss=0.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0,
                         sl=0.80, pfrac=1.0, sl_slip=0.0):
@@ -275,38 +329,122 @@ def eval_kernel_precomp(name, params, c, o, h, l,
     computed inside the Rust kernel.  This function exists for backward
     compatibility with robust_scan.py.
     """
-    return eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)
+    return eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc,
+                       dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip)
 
 
 # =====================================================================
-#  Position extraction helpers
+#  Target and position extraction helpers
 # =====================================================================
 
-def eval_kernel_position(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
-    """Run equity kernel and return only the final position: +1 (long), -1 (short), 0 (flat)."""
-    _, _, _, _, fpos, _ = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)
+def eval_kernel_targets(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+    """Per-bar target positions of the kernel run with these costs.
+
+    ``targets[i]`` (+1 long, -1 short, 0 flat) is decided at bar i's close and
+    is what the backtest holds from bar i+1's open, so
+    ``pos_arr[i + 1] == targets[i]`` unless bar i+1's intrabar stop fires.
+    Executing the targets with the same costs reproduces ``eval_kernel``.
+    Returns an int8 array.
+    """
+    if params is None:
+        return np.zeros(len(c), dtype=np.int8)
+    if not _USE_RUST:
+        raise RuntimeError(_RUST_REQUIRED_MSG)
+    return _rust_generate_targets(
+        name, [float(v) for v in params], *_ohlc(c, o, h, l),
+        sb=sb, ss=ss, cm=cm, lev=lev, dc=dc,
+        dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip,
+    )
+
+
+def eval_kernel_target(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+    """Target position decided at the last bar's close: +1, -1 or 0.
+
+    This is the position the backtest enters at the next open, i.e. the value
+    a live trader must act on now.
+    """
+    targets = eval_kernel_targets(name, params, c, o, h, l, sb, ss, cm, lev, dc,
+                                  dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip)
+    return int(targets[-1]) if len(targets) > 0 else 0
+
+
+def resolve_kernel_params(name, params=None, defaults=None) -> tuple:
+    """Kernel parameter tuple for ``name``.
+
+    ``params`` is None (``defaults``, else the first ``DEFAULT_PARAM_GRIDS``
+    entry), a complete tuple/list in kernel order, or a dict keyed by
+    ``KERNEL_PARAM_NAMES`` / ``KERNEL_PARAM_ALIASES`` that overrides the
+    defaults.  Raises ValueError on an unknown strategy or key, two keys for
+    one parameter, a tuple of the wrong length, or values the kernel rejects.
+    """
+    if not _USE_RUST:
+        raise RuntimeError(_RUST_REQUIRED_MSG)
+    names = KERNEL_PARAM_NAMES.get(name)
+    if names is None:
+        raise ValueError(f"Unknown strategy '{name}'. Available: {KERNEL_NAMES}")
+    base = tuple(DEFAULT_PARAM_GRIDS[name][0] if defaults is None else defaults)
+    if params is None:
+        resolved = base
+    elif isinstance(params, dict):
+        aliases = KERNEL_PARAM_ALIASES.get(name, {})
+        values = list(base)
+        given: Dict[str, str] = {}
+        for key, value in params.items():
+            slot = aliases.get(key, key)
+            if slot not in names:
+                raise ValueError(
+                    f"Unknown parameter '{key}' for {name}; expected keys: {', '.join(names)}"
+                )
+            if slot in given:
+                raise ValueError(f"{name} parameter '{slot}' given twice ('{given[slot]}', '{key}')")
+            given[slot] = key
+            values[names.index(slot)] = value
+        resolved = tuple(values)
+    else:
+        resolved = tuple(params)
+    if len(resolved) != len(names):
+        raise ValueError(
+            f"{name} expects {len(names)} params ({', '.join(names)}), got {len(resolved)}"
+        )
+    try:
+        floats = [float(v) for v in resolved]
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"{name} params must be numbers, got {resolved!r}") from e
+    _qc.check_kernel_params(name, floats)
+    return resolved
+
+
+def eval_kernel_position(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+    """Executed position after the last bar: +1 (long), -1 (short), 0 (flat).
+
+    This lags the strategy's decision by one bar (an order decided at the last
+    close is not filled yet); live trading must use ``eval_kernel_target``.
+    """
+    _, _, _, _, fpos, _ = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc,
+                                               dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip)
     return fpos
 
 
-def eval_kernel_position_array(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
-    """Run equity kernel and return per-bar position array in O(n).
+def eval_kernel_position_array(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0):
+    """Run equity kernel and return the executed position after each bar in O(n).
 
-    Returns np.ndarray of int64 with values +1 (long), -1 (short), 0 (flat)
-    at each bar.
+    Returns np.ndarray of int64 with values +1 (long), -1 (short), 0 (flat).
+    See ``eval_kernel_targets`` for the decided (not yet executed) positions.
     """
-    _, _, _, _, _, pos_arr = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)
+    _, _, _, _, _, pos_arr = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc,
+                                                  dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip)
     return pos_arr
 
 
 def eval_kernel_position_series(
     name, params, c, o, h, l,
-    sb, ss, cm, lev, dc, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0,
+    sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0,
     min_bars: int = 30,
 ) -> np.ndarray:
-    """Return the kernel position at each bar as an int array (+1, -1, 0)."""
+    """Return the executed kernel position at each bar as an int array (+1, -1, 0)."""
     return eval_kernel_position_array(
-        name, params, c, o, h, l,
-        sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
+        name, params, c, o, h, l, sb, ss, cm, lev, dc,
+        dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip,
     )
 
 
@@ -327,8 +465,8 @@ def run_kernel(
     costs = config_to_kernel_costs(config)
     r, d, nt = eval_kernel(
         name, params, c, o, h, l,
-        costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-        costs["dc"], costs["dc_short"], costs["sl"], costs["pfrac"], costs["sl_slip"],
+        costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"],
+        dc_short=costs["dc_short"], sl=costs["sl"], pfrac=costs["pfrac"], sl_slip=costs["sl_slip"],
     )
     sc = _score(r, d, nt)
     return KernelResult(ret_pct=r, max_dd_pct=d, n_trades=nt, params=params, score=sc)
@@ -347,8 +485,8 @@ def run_kernel_detailed(
     costs = config_to_kernel_costs(config)
     r, d, nt, eq, fpos, _ = eval_kernel_detailed(
         name, params, c, o, h, l,
-        costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-        costs["dc"], costs["dc_short"], costs["sl"], costs["pfrac"], costs["sl_slip"],
+        costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"],
+        dc_short=costs["dc_short"], sl=costs["sl"], pfrac=costs["pfrac"], sl_slip=costs["sl_slip"],
     )
     sc = _score(r, d, nt)
     bar_ret = np.diff(eq) / np.maximum(eq[:-1], 1e-10)
@@ -517,6 +655,7 @@ def scan_all_kernels(
     pfrac = costs["pfrac"]
     sl_slip = costs["sl_slip"]
 
+    c, o, h, l = _ohlc(c, o, h, l)
     grids = param_grids if param_grids is not None else DEFAULT_PARAM_GRIDS
     strat_names = strategies or [sn for sn in KERNEL_NAMES if sn in grids]
 
@@ -537,11 +676,11 @@ def scan_all_kernels(
         grid_lists = [[float(x) for x in p] for p in grid]
         try:
             bi, bs, br, bd, bnt, cnt = _rust_scan_strategy(
-                name, grid_lists, c, o, h, l,
-                sb, ss_, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
+                name, grid_lists, c, o, h, l, sb, ss_, cm, lev, dc,
+                dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip,
             )
         except Exception as exc:
-            _logger.warning("Kernel %s scan failed: %s", name, type(exc).__name__)
+            _logger.warning("Kernel %s scan failed: %s: %s", name, type(exc).__name__, exc)
             return _null_result
         bp = grid[bi] if 0 <= bi < len(grid) else None
         return {"params": bp, "score": bs, "ret": br, "dd": bd, "nt": int(bnt), "cnt": int(cnt)}

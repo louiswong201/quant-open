@@ -84,7 +84,7 @@ class OptimizeResult:
             f"  OOS Return:  {self.best.oos_ret:+.1f}%",
             f"  Max DD:      {self.best.max_dd:.1f}%",
             f"  Sharpe:      {self.best.sharpe:.2f}",
-            f"  DSR p-value: {self.best.dsr_pvalue:.3f}  "
+            f"  DSR:         {self.best.dsr_pvalue:.3f}  "
             f"({'robust' if self.best.dsr_pvalue > 0.5 else 'may be overfitted'})",
             f"  MC positive: {self.best.mc_positive*100:.0f}%",
             f"",

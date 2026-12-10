@@ -43,10 +43,24 @@ def _pending_priority_key(order: Order) -> Tuple[float, int]:
     return (0.0, order.submitted_bar)
 
 
+def exit_reference_price(signal: dict, fallback: float, config: BacktestConfig) -> float:
+    """Reference price for an auto-close from ``PortfolioTracker.process_bar_costs``.
+
+    Starts from the signal's trigger ``price`` (stop level, target, or the open
+    on a gap) and adds ``stop_loss_slippage_pct`` against the position for
+    stop-type exits.  Take-profits rest as limits, so they get none.
+    """
+    px = float(signal.get("price", fallback))
+    if signal.get("reason") in ("stop_loss", "trailing_stop"):
+        slip = config.stop_loss_slippage_pct
+        px *= (1.0 - slip) if signal.get("action") == "sell" else (1.0 + slip)
+    return px
+
+
 def _compute_market_impact(
     base_price: float,
     side: OrderSide,
-    shares: int,
+    shares: float,
     bar_volume: float,
     rolling_vol: float,
     config: BacktestConfig,
@@ -152,6 +166,7 @@ class CostModelFillSimulator:
         bar: BarData,
         bar_index: int,
         date: 'pd.Timestamp',
+        info_index: Optional[int] = None,
     ) -> Fill:
         """Compute final execution price and commission, return a Fill.
 
@@ -160,8 +175,13 @@ class CostModelFillSimulator:
           2. Slippage on impacted price (execution friction)
         This avoids double-counting: impact is a market phenomenon,
         slippage is execution infrastructure cost.
+
+        ``info_index`` is the bar whose volume and rolling volatility feed the
+        impact model (default ``bar_index``); fills before the bar's close
+        must pass an earlier bar.
         """
         cfg = self._config
+        k = bar_index if info_index is None else info_index
 
         # Step 1: Market impact on raw mid-price
         # Use DynamicFillEnhancer if available (per-instrument tiers, volume profile)
@@ -170,8 +190,8 @@ class CostModelFillSimulator:
                 base_price=raw_price,
                 is_buy=(order.side == OrderSide.BUY),
                 shares=shares,
-                bar_volume=float(bar.volume[bar_index]),
-                rolling_vol=float(bar.rolling_vol[bar_index]),
+                bar_volume=float(bar.volume[k]),
+                rolling_vol=float(bar.rolling_vol[k]),
                 symbol=order.symbol,
                 bar_index=bar_index,
                 config=cfg,
@@ -181,8 +201,8 @@ class CostModelFillSimulator:
                 base_price=raw_price,
                 side=order.side,
                 shares=shares,
-                bar_volume=float(bar.volume[bar_index]),
-                rolling_vol=float(bar.rolling_vol[bar_index]),
+                bar_volume=float(bar.volume[k]),
+                rolling_vol=float(bar.rolling_vol[k]),
                 config=cfg,
             )
 
@@ -218,6 +238,10 @@ class CostModelFillSimulator:
     ) -> Tuple[List[Fill], List[Order]]:
         """Match pending orders against current bar OHLCV.
 
+        Pending orders fill from the bar's open onwards, before its volume and
+        close are known, so the liquidity cap and impact use the previous
+        bar's volume and volatility.
+
         Returns (fills, remaining_orders).
         """
         symbol_orders = [o for o in pending if o.symbol == symbol]
@@ -228,6 +252,7 @@ class CostModelFillSimulator:
         bar_open = float(bar.open[bar_index])
         bar_high = float(bar.high[bar_index])
         bar_low = float(bar.low[bar_index])
+        info_index = max(bar_index - 1, 0)
 
         for order in sorted(symbol_orders, key=_pending_priority_key):
             if order.shares <= 0:
@@ -239,13 +264,13 @@ class CostModelFillSimulator:
                 remaining.append(order)
                 continue
 
-            available = self._available_shares(symbol, float(bar.volume[bar_index]))
+            available = self._available_shares(symbol, float(bar.volume[info_index]))
             exec_shares = min(order.shares - order.filled_shares, available)
             if exec_shares <= 0:
                 remaining.append(order)
                 continue
 
-            fill = self._make_fill(order, raw_price, exec_shares, bar, bar_index, date)
+            fill = self._make_fill(order, raw_price, exec_shares, bar, bar_index, date, info_index)
             fills.append(fill)
 
             total_filled = order.filled_shares + exec_shares
@@ -271,18 +296,22 @@ class CostModelFillSimulator:
         bar_index: int,
         date: 'pd.Timestamp',
         is_liquidation: bool = False,
+        info_index: Optional[int] = None,
     ) -> Optional[Fill]:
         """Execute a market order immediately. Returns None if liquidity insufficient.
 
         If is_liquidation=True, applies extra slippage penalty to simulate
         liquidation cascade effects (forced selling into thin books).
+        ``info_index`` is the bar whose volume / volatility apply (see
+        ``_make_fill``); intrabar exits pass the previous bar.
         """
-        available = self._available_shares(order.symbol, float(bar.volume[bar_index]))
+        k = bar_index if info_index is None else info_index
+        available = self._available_shares(order.symbol, float(bar.volume[k]))
         exec_shares = min(order.shares, available)
         if exec_shares <= 0:
             return None
 
-        fill = self._make_fill(order, ref_price, exec_shares, bar, bar_index, date)
+        fill = self._make_fill(order, ref_price, exec_shares, bar, bar_index, date, k)
 
         # Apply liquidation cascade penalty on top of normal fill price
         if is_liquidation:

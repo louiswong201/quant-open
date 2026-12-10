@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from ..broker.paper import apply_fill
+
 _PF_CAP = 99.99
 _POS_EPS = 1e-12
 
@@ -48,6 +50,12 @@ CREATE TABLE IF NOT EXISTS signals (
     strategy    TEXT    DEFAULT '',
     signal_type TEXT    NOT NULL,
     params      TEXT    DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS state (
+    key         TEXT    PRIMARY KEY,
+    value       TEXT    NOT NULL,
+    updated     TEXT    NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_trades_ts ON trades(timestamp);
@@ -198,6 +206,24 @@ class TradeJournal:
             (ts, symbol, strategy, signal_type, json.dumps(params or {}))
         )
         self._maybe_flush()
+
+    def save_state(self, key: str, value: Dict[str, Any]) -> None:
+        """Persist a small JSON state blob immediately (latest value per key)."""
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value, updated) VALUES (?,?,?)",
+                (key, json.dumps(value), ts),
+            )
+            self._conn.commit()
+
+    def load_state(self, key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        parsed = self._parse_metadata(row[0])
+        return parsed or None
 
     def get_trades(self, limit: int = 100, symbol: Optional[str] = None) -> pd.DataFrame:
         self._flush()
@@ -426,8 +452,10 @@ class TradeJournal:
     def get_latest_account_state(self, fallback_initial_cash: float = 100_000.0, leverage: float = 1.0) -> Dict[str, Any]:
         """Best-effort recovery of broker cash/positions/entry prices from journal.
 
-        NOTE: If leverage > 1, the cash deducted per buy was notional/leverage + commission,
-        not notional + commission. The replay must match the broker's actual accounting.
+        Trades are replayed with margin accounting: the wallet changes only by
+        realized PnL and commissions, so leverage only affects the margin held
+        (and therefore ``cash``, the free collateral). An exact broker state
+        saved with ``save_state("broker", ...)`` is returned as ``broker_state``.
         """
         self._flush()
         effective_leverage = max(1.0, leverage)
@@ -441,9 +469,10 @@ class TradeJournal:
             trades = self._conn.execute(
                 "SELECT symbol, side, shares, price, commission FROM trades ORDER BY id ASC"
             ).fetchall()
+        broker_state = self.load_state("broker")
 
         initial_cash = float(first_snapshot[0]) if first_snapshot and first_snapshot[0] is not None else float(fallback_initial_cash)
-        replay_cash = initial_cash
+        replay_wallet = initial_cash
         replay_positions: Dict[str, float] = {}
         replay_entries: Dict[str, float] = {}
 
@@ -455,50 +484,33 @@ class TradeJournal:
             comm = float(commission or 0.0)
             if not sym or qty <= 0 or action not in {"buy", "sell"}:
                 continue
-
-            if action == "buy":
-                replay_cash -= px * qty / effective_leverage + comm
-                old_pos = replay_positions.get(sym, 0.0)
-                new_pos = old_pos + qty
-                if old_pos < 0 and new_pos > 0:
-                    replay_entries[sym] = px
-                elif old_pos < 0 and abs(new_pos) <= _POS_EPS:
-                    replay_entries.pop(sym, None)
-                elif old_pos <= 0 and new_pos > 0:
-                    replay_entries[sym] = px
-                elif old_pos > 0:
-                    old_entry = replay_entries.get(sym, px)
-                    replay_entries[sym] = (old_entry * old_pos + px * qty) / new_pos
-            else:
-                replay_cash += px * qty - comm
-                old_pos = replay_positions.get(sym, 0.0)
-                new_pos = old_pos - qty
-                if old_pos > 0 and new_pos <= 0:
-                    replay_entries.pop(sym, None)
-                    if new_pos < 0:
-                        replay_entries[sym] = px
-                elif old_pos <= 0 and new_pos < 0:
-                    old_entry = replay_entries.get(sym, px)
-                    replay_entries[sym] = ((old_entry * abs(old_pos)) + (px * qty)) / abs(new_pos)
-
+            new_pos, new_entry, _closed, realized = apply_fill(
+                replay_positions.get(sym, 0.0), replay_entries.get(sym, px),
+                1 if action == "buy" else -1, qty, px,
+            )
+            replay_wallet += realized - comm
             if abs(new_pos) <= _POS_EPS:
                 replay_positions.pop(sym, None)
                 replay_entries.pop(sym, None)
             else:
                 replay_positions[sym] = new_pos
+                replay_entries[sym] = new_entry
 
+        wallet: Optional[float] = None
         if latest_snapshot:
             snapshot_positions = self._normalize_positions(latest_snapshot[3])
-            snapshot_cash = float(latest_snapshot[2] or replay_cash)
             positions = snapshot_positions or replay_positions
-            cash = snapshot_cash
+            cash = float(latest_snapshot[2] if latest_snapshot[2] is not None else replay_wallet)
             timestamp = str(latest_snapshot[0] or "")
             equity = float(latest_snapshot[1] or cash)
         else:
             positions = replay_positions
-            cash = replay_cash
+            wallet = replay_wallet
+            cash = replay_wallet - sum(
+                abs(q) * replay_entries.get(s, 0.0) for s, q in replay_positions.items()
+            ) / effective_leverage
             timestamp = ""
-            equity = cash
+            equity = replay_wallet
 
         entry_prices = {
             sym: float(replay_entries[sym])
@@ -509,11 +521,13 @@ class TradeJournal:
         return {
             "initial_cash": initial_cash,
             "cash": cash,
+            "wallet": wallet,
             "equity": equity,
             "positions": positions,
             "entry_prices": entry_prices,
+            "broker_state": broker_state,
             "snapshot_timestamp": timestamp,
-            "has_recovery_data": bool(latest_snapshot or trades),
+            "has_recovery_data": bool(latest_snapshot or trades or broker_state),
         }
 
     def get_summary(self) -> Dict[str, Any]:

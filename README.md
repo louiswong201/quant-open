@@ -1,6 +1,8 @@
 # Quant Framework
 
-A production-grade quantitative trading framework featuring **18 built-in strategies**, a **Rust-accelerated backtest kernel**, **multi-timeframe signal fusion**, **22-check pre-trade risk management**, and **async live/paper trading** with real-time dashboards.
+A quantitative trading research framework featuring **18 built-in strategies**, a **Rust-accelerated backtest kernel**, **multi-timeframe signal fusion**, **22-check pre-trade risk management**, and **async live/paper trading** with real-time dashboards.
+
+> **Status: research software, not production-grade.** Backtest results depend on simplified execution and cost assumptions (no liquidation model in the kernel, constant funding, spot data for perpetuals, a hindsight-selected universe) that are documented in [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md). Validate any result out of sample and paper trade before risking capital.
 
 ## Architecture
 
@@ -54,11 +56,16 @@ flowchart TB
 
 ## Quick Start
 
+Requires Python 3.9+ and a Rust toolchain ([rustup](https://rustup.rs)) for the `quant_core` extension. Run all commands from the repository root.
+
 ### 1. Install Python dependencies
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements-dev.txt   # runtime deps + pytest + maturin
 ```
+
+`requirements.txt` alone has the runtime dependencies. SQLAlchemy (`DatabaseDataAdapter`), Polars and sentence-transformers (RAG) are optional and listed there as comments.
 
 ### 2. Build the Rust kernel
 
@@ -70,11 +77,15 @@ cd ..
 
 > If not using a virtualenv, use `maturin build --release` then `pip install target/wheels/*.whl`.
 
+Check the install with `python -m pytest` (the test paths come from `pytest.ini`).
+
 ### 3. Download sample data
 
 ```bash
 python examples/download_multi_tf_data.py
 ```
+
+This writes `data/<interval>/<SYMBOL>_<interval>.csv` (15m, 1h, 4h, 1d) for 9 Binance coins and 6 US stocks, keeping only closed bars. Binance klines come from `api.binance.com`, or from `data-api.binance.vision` where the former answers HTTP 451.
 
 ### 4. Run a backtest
 
@@ -126,6 +137,7 @@ python examples/paper_trading.py --symbols BTCUSDT --strategy MA --interval 1h
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, data flow, and Rust integration |
 | [docs/QUICK_START.md](docs/QUICK_START.md) | Step-by-step installation and first backtest tutorial |
 | [docs/STRATEGIES.md](docs/STRATEGIES.md) | All 18 strategies with parameters and categories |
+| [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md) | Fill timing, fees, funding, sizing, stops and known biases of each backtest path |
 | [docs/LIVE_TRADING.md](docs/LIVE_TRADING.md) | Paper/live trading setup, risk controls, dashboard |
 
 ## Project Structure

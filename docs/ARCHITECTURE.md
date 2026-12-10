@@ -58,7 +58,8 @@ The data layer handles market data acquisition, storage, and delivery.
 - **DataManager** loads OHLCV data from CSV, Parquet, or Arrow files with optional `fast_io=True` for binary mmap reads. A `CacheManager` provides in-memory and disk-level caching.
 - **PriceFeedManager** manages real-time feeds. For crypto, it connects via Binance combined WebSocket streams (`<symbol>@kline_<interval>`). For stocks, it polls yfinance at configurable intervals.
 - **DataValidator** checks for gaps, zero prices, stale timestamps, and monotonicity before data enters the pipeline.
-- **RagContextProvider** (optional) feeds unstructured text through a RAG pipeline, making context available at each bar without look-ahead bias.
+- **RagContextProvider** (optional) feeds unstructured text through a RAG pipeline. Retrieval is point-in-time: pass `as_of_date` (or call `bind_as_of`) and only documents whose `created_at` is strictly earlier are returned; undated documents are excluded. `BaseStrategy.get_rag_context` refuses to query without an as-of date. Engines pass the bar's open time as the current date, so news published during the bar is excluded; pass the bar's close time to include it.
+- **Universe tools** (`UniverseManager`, `CryptoUniverse`) answer point-in-time membership questions. `CrossSectionalMomentum` uses one when given `universe=`; without it the run inherits the survivorship bias of the symbol list.
 
 ### Layer 2: Strategy
 
@@ -66,7 +67,7 @@ Strategies generate position signals (+1 long, 0 flat, -1 short) from OHLC array
 
 - **Rust Kernel (`quant_core`)** implements all 18 built-in strategies in Rust via PyO3. Each strategy receives `(close, open, high, low, params)` and returns an `i8` signal array. The kernel also provides vectorized indicators (EMA, RSI, ATR, MACD, Bollinger bands, etc.), fill simulation helpers, and alpha factor computation.
 - **Strategy Registry** (`backtest/strategies/_registry.py`) unifies Rust and Python strategies behind a common interface. Strategies are identified by name and can be queried, listed, or dispatched through `eval_kernel`.
-- **Python Strategies** (`strategy/`) provide higher-level implementations (e.g., `AdaptiveRegimeEnsemble`, `CrossSectionalMomentum`) using the `BaseStrategy` protocol.
+- **Python Strategies** (`strategy/`) provide higher-level implementations (e.g., `AdaptiveRegimeEnsemble`, `CrossSectionalMomentum`) using the `BaseStrategy` protocol. Fill timing, costs and sizing for each backtest path are described in [EXECUTION_MODEL.md](EXECUTION_MODEL.md).
 
 ### Layer 3: Execution
 

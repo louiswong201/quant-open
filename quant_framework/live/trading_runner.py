@@ -12,6 +12,7 @@ import logging
 import platform
 import signal
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Union
@@ -22,6 +23,7 @@ import pandas as pd
 from ..backtest.config import BacktestConfig
 from ..broker.base import Broker
 from ..broker.live_order_manager import LiveOrderManager
+from ..broker.paper import apply_fill
 from ..features.online_engine import FeatureSnapshot, OnlineFeatureEngine
 from .audit import AuditTrail
 from .events import InMemoryEventBus
@@ -45,6 +47,11 @@ class TradingRunner:
       4. Record trades and equity to TradeJournal
       5. Invoke dashboard update callback
 
+    Position sizing: each new position uses ``position_size_pct`` of account
+    equity as margin, i.e. notional = equity * position_size_pct * leverage.
+    When ``position_size_pct`` is None the fraction comes from the
+    BacktestConfig exactly as the backtest kernels size it.
+
     Between bars, real-time tick updates drive:
       - Stoploss / take-profit monitoring (matching kernel behaviour)
       - Live PnL & equity tracking for the dashboard
@@ -59,7 +66,7 @@ class TradingRunner:
         *,
         bt_config: Optional[BacktestConfig] = None,
         symbol_configs: Optional[Dict[str, BacktestConfig]] = None,
-        position_size_pct: float = 0.05,
+        position_size_pct: Optional[float] = None,
         symbol_size_overrides: Optional[Dict[str, float]] = None,
         equity_snapshot_interval: float = 60.0,
         on_update: Optional[Callable[[], Any]] = None,
@@ -104,6 +111,9 @@ class TradingRunner:
         self._kill_switch_reason = ""
         self._kill_switch_triggered_at = ""
         self._kill_switch_in_progress = False
+        self._kill_switch_unflattened: Dict[str, float] = {}
+        self._inflight_orders = 0
+        self._shutdown_task: Optional[asyncio.Task] = None
         self._recent_trades: Deque[Dict[str, Any]] = deque(maxlen=5000)
         self._recent_signals: Deque[Dict[str, Any]] = deque(maxlen=5000)
         self._equity_points: Deque[Dict[str, Any]] = deque(maxlen=5000)
@@ -112,6 +122,10 @@ class TradingRunner:
         self._initial_cash = float(getattr(getattr(self._broker, "_broker", self._broker), "_initial_cash_stored", 100_000.0) or 100_000.0)
         self._last_daily_reset_date: Optional[str] = None
         self._last_funding_hour: int = -1  # Track last funding application (every 8h)
+        self._background_tasks: set = set()
+        cb = self._circuit_breaker()
+        if cb is not None and hasattr(cb, "add_trip_listener"):
+            cb.add_trip_listener(self._on_circuit_breaker_trip)
 
         # Backtest engine used for live risk validation (same cost model
         # and risk checks as backtesting — eliminates backtest/live divergence).
@@ -173,7 +187,15 @@ class TradingRunner:
             f"-{sl*100:.1f}%" if sl else "off",
             f"+{tp*100:.1f}%" if tp else "off",
         )
-        await self._feed.run()
+        try:
+            await self._feed.run()
+        except Exception as exc:
+            # No more prices means no stops: flatten rather than hold blind.
+            logger.critical("Price feed failed (%s); flattening all positions", exc)
+            await self._activate_kill_switch(f"price_feed_dead: {exc}")
+            raise
+        if self._shutdown_task is not None:
+            await self._shutdown_task
 
     def _hydrate_read_models(self) -> None:
         try:
@@ -294,33 +316,53 @@ class TradingRunner:
         if self._reconciler is not None and self._reconciler.is_halted:
             logger.warning("Order rejected: position reconciler halted (%s)", self._reconciler.halt_reason)
             return {"status": "rejected", "reason": f"reconciler_halt: {self._reconciler.halt_reason}"}
+        # One id per intent: a resubmission of this signal is recognised by
+        # the exchange adapter instead of becoming a second order.
+        signal.setdefault("client_order_id", f"qf-{uuid.uuid4().hex[:24]}")
         submit_started = time.perf_counter()
         self._publish_event("order.command", {"signal": dict(signal)})
-        result = await self._order_manager.submit(self._broker, signal)
-        self._runtime_metrics.signal_to_submit.record_ms((time.perf_counter() - submit_started) * 1000.0)
-        status = str(result.get("status", "")).lower()
-        if status == "rejected":
-            self._runtime_metrics.record_order_reject()
-        elif status == "error":
-            self._runtime_metrics.record_order_error()
-        elif status == "timeout":
-            self._runtime_metrics.record_order_timeout()
-            # CRITICAL: Cancel timed-out orders to prevent phantom fills
-            order_id = result.get("order_id") or result.get("exchange_order_id")
-            if order_id:
-                try:
-                    cancel_res = await self._broker.cancel_order_async(
-                        str(order_id), signal.get("symbol"),
+        # In-flight orders are counted so the kill switch can wait for them
+        # before flattening (otherwise a late fill re-opens the book).
+        self._inflight_orders += 1
+        try:
+            result = await self._order_manager.submit(self._broker, signal)
+            self._runtime_metrics.signal_to_submit.record_ms((time.perf_counter() - submit_started) * 1000.0)
+            status = str(result.get("status", "")).lower()
+            if status == "rejected":
+                self._runtime_metrics.record_order_reject()
+            elif status in ("error", "unknown"):
+                self._runtime_metrics.record_order_error()
+                if status == "unknown":
+                    logger.critical(
+                        "Order %s for %s has UNKNOWN state: %s",
+                        signal.get("client_order_id"), signal.get("symbol", ""), result.get("message", ""),
                     )
-                    logger.warning(
-                        "Cancelled timed-out order %s for %s: %s",
-                        order_id, signal.get("symbol", ""), cancel_res.get("status", "?"),
-                    )
-                except Exception as cancel_exc:
-                    logger.error(
-                        "Failed to cancel timed-out order %s: %s — MANUAL CHECK REQUIRED",
-                        order_id, cancel_exc,
-                    )
+                    if self._alert_manager is not None:
+                        self._schedule(self._alert_manager.send(
+                            "CRITICAL", "ORDER STATE UNKNOWN",
+                            f"{signal.get('symbol', '')} {signal.get('action', '')} {signal.get('shares', '')}: "
+                            f"{result.get('message', '')}",
+                        ))
+            elif status == "timeout":
+                self._runtime_metrics.record_order_timeout()
+                # CRITICAL: Cancel timed-out orders to prevent phantom fills
+                order_id = result.get("order_id") or result.get("exchange_order_id")
+                if order_id and not result.get("cancel_requested"):
+                    try:
+                        cancel_res = await self._broker.cancel_order_async(
+                            str(order_id), signal.get("symbol"),
+                        )
+                        logger.warning(
+                            "Cancelled timed-out order %s for %s: %s",
+                            order_id, signal.get("symbol", ""), cancel_res.get("status", "?"),
+                        )
+                    except Exception as cancel_exc:
+                        logger.error(
+                            "Failed to cancel timed-out order %s: %s — MANUAL CHECK REQUIRED",
+                            order_id, cancel_exc,
+                        )
+        finally:
+            self._inflight_orders -= 1
         if self._audit is not None:
             try:
                 fill_price = result.get("fill_price")
@@ -415,73 +457,154 @@ class TradingRunner:
         fill_price: float,
         fill_qty: float,
         side: str,
+        prior_qty: Optional[float] = None,
     ) -> float:
         """Update entry price after a fill and return realized PnL.
 
-        Logic:
-        - Adding to position (same direction): weighted average entry price
-        - Partial close (reducing position): PRESERVE original entry price
-        - Position reversal (flip long<->short): use new fill price
-        - Full close (position == 0): delete the entry
+        ``prior_qty`` is the position before the fill; when omitted it is
+        taken from the entry book, or derived from the broker's position
+        after the fill. Only the part of the fill that offsets the prior
+        position realizes PnL; a reversal opens the remainder at the fill
+        price, a partial close keeps the original entry.
         """
-        positions = self._broker.get_positions()
-        cur_qty = positions.get(symbol, 0.0)
-        prior = self._entry_prices.get(symbol)  # (entry_price, prior_qty) or None
-        pnl = 0.0
-
-        if prior is None:
-            # New position — record entry if we have a position
-            if cur_qty != 0:
-                self._entry_prices[symbol] = (fill_price, cur_qty)
-            return pnl
-
-        entry, prior_qty = prior
-
-        # Determine if this fill closes/reduces or adds to position
-        if side == "buy":
-            if prior_qty < 0:
-                # Was short; buying reduces/closes/reverses
-                pnl = (entry - fill_price) * fill_qty
-                if cur_qty == 0:
-                    # Full close
-                    self._entry_prices.pop(symbol, None)
-                elif cur_qty < 0:
-                    # Partial close — preserve original entry
-                    self._entry_prices[symbol] = (entry, cur_qty)
-                else:
-                    # Reversal — long now, use new fill price
-                    self._entry_prices[symbol] = (fill_price, cur_qty)
+        sign = 1 if side == "buy" else -1
+        prior = self._entry_prices.get(symbol)  # (entry_price, qty) or None
+        if prior_qty is None:
+            if prior is not None:
+                prior_qty = float(prior[1])
             else:
-                # Was long (or zero); buying adds to long
-                total_qty = prior_qty + fill_qty
-                if total_qty > 0:
-                    avg = (entry * prior_qty + fill_price * fill_qty) / total_qty
-                    self._entry_prices[symbol] = (avg, cur_qty)
-                else:
-                    self._entry_prices[symbol] = (fill_price, cur_qty)
-        elif side == "sell":
-            if prior_qty > 0:
-                # Was long; selling reduces/closes/reverses
-                pnl = (fill_price - entry) * fill_qty
-                if cur_qty == 0:
-                    # Full close
-                    self._entry_prices.pop(symbol, None)
-                elif cur_qty > 0:
-                    # Partial close — preserve original entry
-                    self._entry_prices[symbol] = (entry, cur_qty)
-                else:
-                    # Reversal — short now, use new fill price
-                    self._entry_prices[symbol] = (fill_price, cur_qty)
-            else:
-                # Was short (or zero); selling adds to short
-                total_qty = abs(prior_qty) + fill_qty
-                if total_qty > 0:
-                    avg = (entry * abs(prior_qty) + fill_price * fill_qty) / total_qty
-                    self._entry_prices[symbol] = (avg, cur_qty)
-                else:
-                    self._entry_prices[symbol] = (fill_price, cur_qty)
-
+                cur = float(self._broker.get_positions().get(symbol, 0.0))
+                prior_qty = cur - sign * float(fill_qty)
+        entry = float(prior[0]) if prior is not None else float(fill_price)
+        new_qty, new_entry, _closed, pnl = apply_fill(
+            float(prior_qty), entry, sign, float(fill_qty), float(fill_price),
+        )
+        if abs(new_qty) > 1e-12:
+            self._entry_prices[symbol] = (new_entry, new_qty)
+        else:
+            self._entry_prices.pop(symbol, None)
         return pnl
+
+    @staticmethod
+    def _filled_qty(result: Dict[str, Any], requested: float) -> float:
+        """Quantity actually executed for an order result (partial fills included)."""
+        status = str(result.get("status", "")).lower()
+        try:
+            filled = float(result.get("filled_shares") or 0.0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        if status == "filled":
+            return filled if filled > 0 else float(requested)
+        if status in ("partial", "cancelled", "timeout", "expired"):
+            return max(0.0, filled)
+        return 0.0
+
+    async def _book_fill(
+        self,
+        signal: Dict[str, Any],
+        result: Dict[str, Any],
+        filled: float,
+        prior_qty: float,
+        *,
+        strategy: str,
+        timestamp: Optional[datetime],
+    ) -> float:
+        """Record an executed quantity: entry book, PnL, journal and events."""
+        symbol = signal["symbol"]
+        side = signal["action"]
+        fill_price = float(result.get("fill_price") or signal.get("price") or 0.0)
+        commission = float(result.get("commission", 0.0) or 0.0)
+        async with self._entry_lock:
+            pnl = self._update_entry_price(symbol, fill_price, filled, side, prior_qty=prior_qty)
+        pnl -= commission
+        self._record_pnl_to_broker(pnl)
+
+        realized = prior_qty * (1 if side == "buy" else -1) < 0
+        position_after = prior_qty + (filled if side == "buy" else -filled)
+        trade_metadata = {"realized": realized, "position_after": position_after}
+        if str(result.get("status", "")).lower() != "filled":
+            trade_metadata["order_status"] = str(result.get("status", ""))
+        self._record_trade_read_model(
+            symbol=symbol,
+            side=side,
+            shares=filled,
+            price=fill_price,
+            commission=commission,
+            pnl=pnl,
+            strategy=strategy,
+            metadata=trade_metadata,
+            timestamp=timestamp,
+        )
+        self._journal.record_trade(
+            symbol=symbol,
+            side=side,
+            shares=filled,
+            price=fill_price,
+            commission=commission,
+            pnl=pnl,
+            strategy=strategy,
+            metadata=trade_metadata,
+            timestamp=timestamp,
+        )
+        self._publish_event(
+            "order.fill",
+            {
+                "symbol": symbol,
+                "side": side,
+                "shares": filled,
+                "price": fill_price,
+                "commission": commission,
+                "pnl": pnl,
+                "strategy": strategy,
+            },
+        )
+        return pnl
+
+    def _plan_orders(self, sig: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Turn a target-direction signal into side-aware orders.
+
+        The signal's action/intent give the target side (close -> flat). An
+        opposite-side holding is closed with an exact reduce-only order; the
+        new side is then opened with a fresh size. A holding already on the
+        target side is left alone.
+        """
+        symbol = sig["symbol"]
+        held = float(self._broker.get_positions().get(symbol, 0.0))
+        intent = sig.get("intent") or "open"
+        target = 0 if intent == "close" else (1 if sig["action"] == "buy" else -1)
+        legs: List[Dict[str, Any]] = []
+        if abs(held) > 1e-12 and (target == 0 or held * target < 0):
+            legs.append({
+                **sig,
+                "action": "sell" if held > 0 else "buy",
+                "intent": "close",
+                "shares": abs(held),
+                "reduce_only": True,
+            })
+        if target != 0 and not held * target > 1e-12:
+            open_leg = {**sig, "intent": "open"}
+            open_leg.pop("reduce_only", None)
+            shares = self._calc_shares(open_leg)
+            if shares > 0:
+                open_leg["shares"] = shares
+                legs.append(open_leg)
+        elif target != 0:
+            logger.info("Signal %s %s ignored: already holding %+.6f", sig["action"], symbol, held)
+        return legs
+
+    def _passes_backtest_risk_checks(self, order: Dict[str, Any]) -> bool:
+        if self._backtest_engine is None or not self._backtest_engine._risk_checks:
+            return True
+        prices = self._get_prices()
+        positions = self._broker.get_positions()
+        cash = self._broker.get_cash()
+        nav = self._broker.get_equity(prices)
+        for rc in self._backtest_engine._risk_checks:
+            result = rc.check(order, nav=nav, positions=positions, current_prices=prices, cash=cash)
+            if not result.passed and result.severity == "CRITICAL":
+                logger.info("Risk gate blocked: %s — %s", result.rule, result.details)
+                return False
+        return True
 
     async def _on_bar(self, bar: BarEvent) -> None:
         if not self._running:
@@ -589,37 +712,17 @@ class TradingRunner:
 
         self._runtime_metrics.bar_to_signal.record_ms((time.perf_counter() - bar_started) * 1000.0)
 
-        # Risk gate: if BacktestEngine has risk_checks, validate signal
-        # through the same risk checks used in backtesting.
-        if sig is not None and self._backtest_engine is not None and self._backtest_engine._risk_checks:
-            positions = self._broker.get_positions()
-            cash = self._broker.get_cash()
-            # Use signed qty for NAV: long adds value, short subtracts.
-            # abs(q) would inflate NAV by treating shorts as positive.
-            nav = cash + sum(float(q) * self._live_prices.get(s, 0) for s, q in positions.items())
-            for rc in self._backtest_engine._risk_checks:
-                result = rc.check(
-                    {**sig, "shares": sig.get("shares", 0), "price": bar.close},
-                    nav=nav, positions=positions, current_prices=self._live_prices, cash=cash,
-                )
-                if not result.passed and result.severity == "CRITICAL":
-                    logger.info("Risk gate blocked: %s — %s", result.rule, result.details)
-                    sig = None
-                    break
+        legs: List[Dict[str, Any]] = []
+        if sig is not None:
+            sig["price"] = bar.close
+            sig["feature_set_version"] = self._feature_engine.feature_set_version
+            legs = self._plan_orders(sig)
 
-        if sig is None:
+        if not legs:
             now = time.time()
             if now - self._last_eq_snapshot >= self._eq_interval:
                 self._take_equity_snapshot()
             return
-
-        shares = self._calc_shares(sig)
-        if shares <= 0:
-            return
-
-        sig["shares"] = shares
-        sig["price"] = bar.close
-        sig["feature_set_version"] = self._feature_engine.feature_set_version
 
         self._record_signal_read_model(
             symbol=symbol,
@@ -637,71 +740,30 @@ class TradingRunner:
         )
         self._publish_event("signal.intent", {"signal": dict(sig), "timestamp": bar.timestamp.isoformat()})
 
-        result = await self._submit_signal(sig, signal_ts=bar.timestamp)
-        status = result.get("status", "rejected")
-
-        if status == "filled":
-            fill_price = result.get("fill_price", bar.close)
-            commission = result.get("commission", 0.0)
-            filled_shares = result.get("filled_shares", shares)
-
-            async with self._entry_lock:
-                prior_entry = self._entry_prices.get(symbol)
-                was_realized_close = False
-                if sig["action"] == "buy":
-                    was_realized_close = prior_entry is not None and prior_entry[1] < 0
-                elif sig["action"] == "sell":
-                    was_realized_close = prior_entry is not None and prior_entry[1] > 0
-
-                pnl = self._update_entry_price(symbol, fill_price, filled_shares, sig["action"])
-            pnl -= commission
-
-            self._record_pnl_to_broker(pnl)
-
-            positions = self._broker.get_positions()
-            cur_qty = positions.get(symbol, 0)
-            trade_metadata = {"realized": was_realized_close, "position_after": cur_qty}
-            self._record_trade_read_model(
-                symbol=symbol,
-                side=sig["action"],
-                shares=filled_shares,
-                price=fill_price,
-                commission=commission,
-                pnl=pnl,
-                strategy=sig.get("strategy", ""),
-                metadata=trade_metadata,
-                timestamp=bar.timestamp,
-            )
-            self._journal.record_trade(
-                symbol=symbol,
-                side=sig["action"],
-                shares=filled_shares,
-                price=fill_price,
-                commission=commission,
-                pnl=pnl,
-                strategy=sig.get("strategy", ""),
-                metadata=trade_metadata,
-                timestamp=bar.timestamp,
-            )
-            self._publish_event(
-                "order.fill",
-                {
-                    "symbol": symbol,
-                    "side": sig["action"],
-                    "shares": filled_shares,
-                    "price": fill_price,
-                    "commission": commission,
-                    "pnl": pnl,
-                    "strategy": sig.get("strategy", ""),
-                },
-            )
-            logger.info(
-                "%s %s %s @ %.4f (%.0f shares, pnl=%.2f)",
-                sig["action"].upper(), symbol, sig.get("strategy", ""),
-                fill_price, filled_shares, pnl,
-            )
-        else:
-            logger.debug("Order rejected for %s: %s", symbol, result.get("message", ""))
+        for leg in legs:
+            if not self._passes_backtest_risk_checks(leg):
+                break
+            prior_qty = float(self._broker.get_positions().get(symbol, 0.0))
+            result = await self._submit_signal(leg, signal_ts=bar.timestamp)
+            filled = self._filled_qty(result, leg["shares"])
+            if filled > 0:
+                pnl = await self._book_fill(
+                    leg, result, filled, prior_qty,
+                    strategy=sig.get("strategy", ""), timestamp=bar.timestamp,
+                )
+                logger.info(
+                    "%s %s %s @ %.4f (%.6f shares, pnl=%.2f)",
+                    leg["action"].upper(), symbol, sig.get("strategy", ""),
+                    float(result.get("fill_price") or bar.close), filled, pnl,
+                )
+            else:
+                logger.debug("Order rejected for %s: %s", symbol, result.get("message", ""))
+            if leg.get("intent") == "close" and filled + 1e-9 < float(leg["shares"]):
+                logger.warning(
+                    "Close of %s incomplete (%.6f of %.6f, status=%s) — not opening the new side",
+                    symbol, filled, float(leg["shares"]), result.get("status"),
+                )
+                break
 
         self._take_equity_snapshot()
         self._invalidate_state_cache()
@@ -775,6 +837,8 @@ class TradingRunner:
             "symbol": symbol,
             "shares": abs(qty),
             "price": trigger_price,
+            "intent": "close",
+            "reduce_only": True,
             "strategy": f"tick_{reason}",
             "feature_set_version": self._feature_engine.feature_set_version,
         }
@@ -793,79 +857,96 @@ class TradingRunner:
             timestamp=tick.timestamp,
         )
         result = await self._submit_signal(order_sig, signal_ts=tick.timestamp)
-        if result.get("status") == "filled":
-            fill_price = result.get("fill_price", trigger_price)
-            commission = result.get("commission", 0.0)
-            filled = result.get("filled_shares", abs(qty))
-            pnl = 0.0
-            if qty > 0:
-                pnl = (fill_price - entry_price) * filled - commission
-            else:
-                pnl = (entry_price - fill_price) * filled - commission
-
-            self._record_pnl_to_broker(pnl)
-            async with self._entry_lock:
-                self._entry_prices.pop(symbol, None)
-            self._sl_triggered.pop(symbol, None)
-
-            trade_metadata = {"realized": True, "position_after": 0.0}
-            self._record_trade_read_model(
-                symbol=symbol,
-                side=action,
-                shares=filled,
-                price=fill_price,
-                commission=commission,
-                pnl=pnl,
-                strategy=f"tick_{reason}",
-                metadata=trade_metadata,
-                timestamp=tick.timestamp,
-            )
-            self._journal.record_trade(
-                symbol=symbol, side=action, shares=filled,
-                price=fill_price, commission=commission, pnl=pnl,
-                strategy=f"tick_{reason}",
-                metadata=trade_metadata,
-                timestamp=tick.timestamp,
+        filled = self._filled_qty(result, abs(qty))
+        self._sl_triggered.pop(symbol, None)
+        if filled > 0:
+            pnl = await self._book_fill(
+                order_sig, result, filled, float(qty),
+                strategy=f"tick_{reason}", timestamp=tick.timestamp,
             )
             logger.info(
                 "[TICK %s] %s %s @ %.4f (%.4f shares, pnl=%.2f, entry=%.4f)",
-                reason, action.upper(), symbol, fill_price, filled, pnl, entry_price,
+                reason, action.upper(), symbol, float(result.get("fill_price") or trigger_price),
+                filled, pnl, entry_price,
             )
             self._take_equity_snapshot()
             self._invalidate_state_cache()
             await self._run_update_callback()
-        else:
-            self._sl_triggered.pop(symbol, None)
+
+    def _circuit_breaker(self) -> Optional[Any]:
+        if isinstance(self._broker, RiskManagedBroker):
+            return self._broker._cb
+        return None
 
     def _record_pnl_to_broker(self, pnl: float) -> None:
         """Forward realized PnL to RiskManagedBroker's circuit breaker if available."""
-        from .risk import RiskManagedBroker
-        broker = self._broker
-        if isinstance(broker, RiskManagedBroker) and broker._cb is not None:
-            was_tripped = broker._cb.is_tripped
-            broker._cb.record_pnl(pnl)
-            # Send alert when circuit breaker trips
-            if not was_tripped and broker._cb.is_tripped and self._alert_manager is not None:
-                reason = broker._cb.trip_reason
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(self._alert_manager.send(
-                        "CRITICAL", "CIRCUIT BREAKER TRIPPED",
-                        f"Reason: {reason}\nAll trading halted. Manual reset required.",
-                    ))
-                except Exception:
-                    logger.error("Failed to send circuit breaker alert")
+        cb = self._circuit_breaker()
+        if cb is not None:
+            cb.record_pnl(pnl)
+
+    def _schedule(self, coro: Any) -> None:
+        """Run ``coro`` on the runner's loop from loop callbacks or other threads."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            coro.close()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            task = loop.create_task(coro)
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        elif loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        else:
+            coro.close()
+
+    def _on_circuit_breaker_trip(self, reason: str) -> None:
+        cb = self._circuit_breaker()
+        flatten = bool(getattr(getattr(cb, "config", None), "flatten_on_trip", False))
+        if self._alert_manager is not None:
+            action = (
+                "Flattening all positions."
+                if flatten else
+                "New exposure blocked; stop-losses and closes still allowed. Manual reset required."
+            )
+            self._schedule(self._alert_manager.send("CRITICAL", "CIRCUIT BREAKER TRIPPED", f"Reason: {reason}\n{action}"))
+        if flatten and not (self._kill_switch_active or self._kill_switch_in_progress):
+            self._schedule(self._activate_kill_switch(f"Circuit breaker: {reason}"))
 
     def _get_config(self, symbol: str) -> Optional[BacktestConfig]:
         """Per-symbol config with fallback to the global bt_config."""
         return self._symbol_configs.get(symbol, self._bt_config)
 
+    def _exec_broker(self) -> Broker:
+        """The broker that executes orders (unwraps RiskManagedBroker)."""
+        return getattr(self._broker, "_broker", self._broker)
+
+    def _position_fraction(self, symbol: str) -> float:
+        """Fraction of equity committed as margin to one new position."""
+        override = self._symbol_size_overrides.get(symbol)
+        if override is not None:
+            return float(override)
+        if self._pos_size_pct is not None:
+            return float(self._pos_size_pct)
+        cfg = self._get_config(symbol)
+        if cfg is None:
+            return 0.05
+        if cfg.auto_position_sizing:
+            return float(cfg.default_position_fraction)
+        from ..backtest.kernel_common import config_to_kernel_costs
+        return float(config_to_kernel_costs(cfg)["pfrac"])
+
     def _calc_shares(self, sig: Dict[str, Any]) -> float:
         """Position sizing — uses BacktestConfig parameters for backtest/live parity.
 
-        Formula matches BacktestEngine auto_sizing:
+        close -> the held quantity. open/reverse -> the size of the new
+        position on the target side (a reversal closes the held quantity in
+        a separate reduce-only order):
           shares = equity * position_fraction * leverage / price
-        where position_fraction comes from BacktestConfig (not a separate live param).
+        equity is the broker's account equity (wallet + unrealized PnL).
         """
         price = float(sig.get("price", 0))
         # NaN/Inf/negative guard — prevents NaN shares propagating to order submission
@@ -877,38 +958,27 @@ class TradingRunner:
         intent = sig.get("intent", "open")
         positions = self._broker.get_positions()
         held_qty = float(positions.get(symbol, 0))
-        allow_frac = getattr(self._broker, "_allow_fractional", False)
 
         if intent == "close":
             return abs(held_qty) if abs(held_qty) > 1e-12 else 0.0
 
-        # Use BacktestConfig for sizing parity with backtest engine
         cfg = self._get_config(symbol)
         leverage = cfg.leverage if cfg else 1.0
-        # position_fraction from config (same as backtest), with per-symbol override
-        position_fraction = self._symbol_size_overrides.get(symbol)
-        if position_fraction is None:
-            position_fraction = cfg.default_position_fraction if cfg and cfg.auto_position_sizing else (cfg.position_fraction if cfg else self._pos_size_pct)
+        allow_frac = getattr(self._exec_broker(), "_allow_fractional", None)
+        if allow_frac is None:
+            allow_frac = bool(cfg.allow_fractional_shares) if cfg else False
+        position_fraction = self._position_fraction(symbol)
 
-        equity = self._broker.get_cash()
-        for sym, qty in positions.items():
-            px = self._live_prices.get(sym) or self._feed.get_latest_prices().get(sym, 0.0)
-            if np.isfinite(px):
-                equity += float(qty) * px
+        equity = float(self._broker.get_equity(self._get_prices()))
         if not np.isfinite(equity) or equity <= 0:
             logger.warning("_calc_shares: invalid equity %.2f — returning 0", equity)
             return 0.0
 
         new_open_notional = equity * position_fraction * leverage
-        new_open_shares = new_open_notional / price
-        if not np.isfinite(new_open_shares):
+        total = new_open_notional / price
+        if not np.isfinite(total):
             logger.warning("_calc_shares: NaN shares computed for %s — returning 0", sig.get("symbol", ""))
             return 0.0
-
-        if intent == "reverse":
-            total = abs(held_qty) + new_open_shares
-        else:
-            total = new_open_shares
 
         if not allow_frac:
             shares = int(total)
@@ -928,23 +998,20 @@ class TradingRunner:
     def _take_equity_snapshot(self) -> None:
         prices = self._get_prices()
         positions = self._broker.get_positions()
-        cash = self._broker.get_cash()
-        equity = cash
         for sym, shares in positions.items():
             px = prices.get(sym, 0.0)
-            # Guard: if position has no price, use last known good price
-            # to prevent equity collapse → false kill switch trigger
             if abs(float(shares)) > 1e-12 and (px <= 0 or not np.isfinite(px)):
-                # Try last known price from _live_prices
-                fallback = self._live_prices.get(sym, 0.0)
-                if fallback > 0 and np.isfinite(fallback):
-                    px = fallback
-                    logger.debug("Equity snapshot: using last-known price %.4f for %s", px, sym)
-                else:
-                    logger.warning("Equity snapshot: no price for %s (qty=%.4f) — using 0", sym, shares)
-            equity += float(shares) * px
+                logger.warning("Equity snapshot: no price for %s (qty=%.4f) — using last mark", sym, shares)
+        cash = self._broker.get_cash()
+        equity = float(self._broker.get_equity(prices))
         self._record_equity_read_model(equity=equity, cash=cash, positions=positions)
         self._journal.record_equity(equity=equity, cash=cash, positions=positions)
+        export_state = getattr(self._exec_broker(), "export_state", None)
+        if callable(export_state):
+            try:
+                self._journal.save_state("broker", export_state())
+            except Exception:
+                logger.warning("Failed to persist broker state", exc_info=True)
         self._publish_event("journal.equity_snapshot", {"equity": equity, "cash": cash, "positions": positions})
         self._last_eq_snapshot = time.time()
         self._runtime_metrics.set_queue_depth(int(self._journal.get_write_metrics().get("pending_rows", 0)))
@@ -969,18 +1036,35 @@ class TradingRunner:
         else:
             fallback_initial = float(getattr(self._broker, "_initial_cash_stored", fallback_initial) or fallback_initial)
 
-        restored = self._journal.get_latest_account_state(fallback_initial_cash=fallback_initial)
+        restore_target = inner if inner is not None else self._broker
+        leverage = float(getattr(restore_target, "leverage", 1.0) or 1.0)
+        restored = self._journal.get_latest_account_state(fallback_initial_cash=fallback_initial, leverage=leverage)
         if not restored.get("has_recovery_data"):
             return restored
 
-        restore_target = inner if inner is not None else self._broker
         restore_fn = getattr(restore_target, "restore_state", None)
-        if callable(restore_fn):
+        broker_state = restored.get("broker_state")
+        if callable(restore_fn) and broker_state:
+            restore_fn(
+                wallet=float(broker_state["wallet"]),
+                positions=broker_state.get("positions", {}),
+                entry_prices=broker_state.get("entry_prices", {}),
+                marks=broker_state.get("marks", {}),
+                initial_cash=float(broker_state.get("initial_cash", restored.get("initial_cash", fallback_initial))),
+            )
+            restored["positions"] = dict(broker_state.get("positions", {}))
+            restored["entry_prices"] = dict(broker_state.get("entry_prices", {}))
+            restored["cash"] = float(restore_target.get_cash())
+        elif callable(restore_fn):
+            kwargs: Dict[str, Any] = {}
+            if restored.get("wallet") is not None:
+                kwargs["wallet"] = float(restored["wallet"])
             restore_fn(
                 cash=float(restored.get("cash", fallback_initial)),
                 positions=restored.get("positions", {}),
                 entry_prices=restored.get("entry_prices", {}),
                 initial_cash=float(restored.get("initial_cash", fallback_initial)),
+                **kwargs,
             )
 
         self._entry_prices = {
@@ -1000,44 +1084,60 @@ class TradingRunner:
         return restored
 
     def _shutdown(self) -> None:
+        """SIGINT/SIGTERM handler: schedule the graceful shutdown and return.
+
+        Signal handlers run on the event loop thread, so this must never
+        block on work that needs the loop (flattening does).
+        """
         logger.info("Shutdown signal received — closing all positions before exit")
         self._running = False
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            self._close_journals()
+            return
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # CRITICAL: Flatten all positions on shutdown to prevent dangling exposure.
-                # Use run_coroutine_threadsafe + result(timeout) to BLOCK until done,
-                # not fire-and-forget create_task which the process may exit before completing.
-                async def _graceful_shutdown():
-                    try:
-                        positions = self._broker.get_positions()
-                        open_pos = {s: q for s, q in positions.items() if abs(float(q)) > 1e-10}
-                        if open_pos:
-                            logger.warning("Shutdown: closing %d open position(s): %s", len(open_pos), list(open_pos.keys()))
-                            ks = KillSwitch(self._broker, alert_manager=self._alert_manager)
-                            try:
-                                closed = await asyncio.wait_for(ks.flatten_all("graceful_shutdown"), timeout=30.0)
-                                logger.info("Shutdown: closed %d position(s)", len(closed))
-                            except asyncio.TimeoutError:
-                                logger.critical("Shutdown: position flattening TIMED OUT after 30s — POSITIONS MAY BE OPEN")
-                            except RuntimeError as e:
-                                logger.critical("Shutdown: %s", e)
-                        else:
-                            logger.info("Shutdown: no open positions")
-                    except Exception as e:
-                        logger.critical("Shutdown: error closing positions: %s", e)
-                    finally:
-                        await self._feed.stop_all()
-                        if self._event_bus is not None:
-                            await self._event_bus.stop()
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._start_shutdown_task()
+        else:
+            loop.call_soon_threadsafe(self._start_shutdown_task)
 
-                fut = asyncio.run_coroutine_threadsafe(_graceful_shutdown(), loop)
+    def _start_shutdown_task(self) -> None:
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.get_running_loop().create_task(self._graceful_shutdown())
+        else:
+            logger.info("Shutdown already in progress")
+
+    async def _graceful_shutdown(self) -> None:
+        """Flatten positions (booked to the journal), then close journals and stop feeds."""
+        try:
+            positions = self._broker.get_positions()
+            open_pos = {s: q for s, q in positions.items() if abs(float(q)) > 1e-10}
+            if open_pos:
+                logger.warning("Shutdown: closing %d open position(s): %s", len(open_pos), list(open_pos.keys()))
+                res = await asyncio.wait_for(self._activate_kill_switch("graceful_shutdown"), timeout=30.0)
+                if res.get("status") == "triggered":
+                    logger.info("Shutdown: closed %d position(s)", res.get("closed_positions", 0))
+                else:
+                    logger.critical("Shutdown: flatten incomplete — POSITIONS MAY BE OPEN: %s", res.get("message", res))
+            else:
+                logger.info("Shutdown: no open positions")
+        except asyncio.TimeoutError:
+            logger.critical("Shutdown: position flattening TIMED OUT after 30s — POSITIONS MAY BE OPEN")
+        except Exception as e:
+            logger.critical("Shutdown: error closing positions: %s", e)
+        finally:
+            if self._event_bus is not None:
                 try:
-                    fut.result(timeout=35)  # Block until shutdown completes or times out
+                    await self._event_bus.stop()
                 except Exception as e:
-                    logger.error("Shutdown future failed: %s", e)
-        except Exception:
-            pass
+                    logger.error("Shutdown: event bus stop failed: %s", e)
+            self._close_journals()
+            await self._feed.stop_all()
+
+    def _close_journals(self) -> None:
         try:
             self._journal.close()
         except Exception:
@@ -1065,76 +1165,84 @@ class TradingRunner:
         except Exception as e:
             logger.debug("Update callback error: %s", e)
 
+    async def _wait_for_inflight_orders(self, timeout: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self._inflight_orders > 0 and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        return self._inflight_orders <= 0
+
+    async def _book_kill_switch_fills(self, closed: List[Dict[str, Any]], strategy: str = "kill_switch") -> None:
+        for item in closed:
+            result = item.get("result", {}) or {}
+            filled = self._filled_qty(result, float(item.get("requested_shares", 0.0) or 0.0))
+            if filled <= 0:
+                continue
+            order = {"symbol": str(item.get("symbol", "")), "action": str(item.get("side", "")),
+                     "price": result.get("fill_price")}
+            await self._book_fill(order, result, filled, float(item.get("position_before", 0.0) or 0.0),
+                                  strategy=strategy, timestamp=None)
+            self._sl_triggered.pop(order["symbol"], None)
+
     async def _activate_kill_switch(self, reason: str) -> Dict[str, Any]:
+        """Halt trading and flatten every position.
+
+        New orders are rejected immediately; orders already in flight are
+        given up to 10 s to finish so their fills are flattened too. Can be
+        re-run while positions remain open (a failed or partial flatten).
+        """
         if self._kill_switch_in_progress:
             return {"status": "busy", "message": "kill switch already running"}
-        if self._kill_switch_active:
-            return {"status": "already_triggered", "message": self._kill_switch_reason}
-
-        self._kill_switch_in_progress = True
-        self._running = False
-        self._kill_switch_active = True
-        self._kill_switch_reason = reason
-        self._kill_switch_triggered_at = datetime.now(timezone.utc).isoformat()
-        self._invalidate_state_cache()
-
-        positions_before = {
+        open_positions = {
             sym: qty for sym, qty in self._broker.get_positions().items()
             if abs(float(qty)) > 1e-10
         }
+        if self._kill_switch_active and not open_positions and not self._kill_switch_unflattened:
+            return {"status": "already_triggered", "message": self._kill_switch_reason}
+
+        retry = self._kill_switch_active
+        self._kill_switch_in_progress = True
+        self._running = False
+        self._kill_switch_active = True
+        if not retry:
+            self._kill_switch_reason = reason
+            self._kill_switch_triggered_at = datetime.now(timezone.utc).isoformat()
+        self._invalidate_state_cache()
 
         try:
-            closed = await KillSwitch(self._broker, alert_manager=self._alert_manager).flatten_all(reason)
-            for item in closed:
-                result = item.get("result", {}) or {}
-                if result.get("status") != "filled":
-                    continue
+            if not await self._wait_for_inflight_orders(10.0):
+                logger.critical("Kill switch: %d order(s) still in flight after 10s — flattening anyway",
+                                self._inflight_orders)
+            ks = KillSwitch(self._broker, alert_manager=self._alert_manager, price_provider=self._get_prices)
+            error: Optional[Exception] = None
+            try:
+                closed = await ks.flatten_all(reason)
+            except RuntimeError as e:
+                error = e
+                closed = list(getattr(e, "closed", []))
+            await self._book_kill_switch_fills(closed)
+            self._kill_switch_unflattened = ks.unflattened_positions
 
-                symbol = str(item.get("symbol", ""))
-                prior_qty = float(positions_before.get(symbol, 0.0))
-                if abs(prior_qty) <= 1e-10:
-                    continue
-
-                fill_price = float(result.get("fill_price", 0.0) or 0.0)
-                filled_shares = float(result.get("filled_shares", abs(prior_qty)) or abs(prior_qty))
-                commission = float(result.get("commission", 0.0) or 0.0)
-
-                async with self._entry_lock:
-                    entry_data = self._entry_prices.get(symbol)
-                entry_price = entry_data[0] if isinstance(entry_data, tuple) else float(entry_data or 0.0)
-                pnl = 0.0
-                if fill_price > 0 and entry_price > 0:
-                    if prior_qty > 0:
-                        pnl = (fill_price - entry_price) * filled_shares - commission
-                    else:
-                        pnl = (entry_price - fill_price) * filled_shares - commission
-
-                self._record_pnl_to_broker(pnl)
-                self._journal.record_trade(
-                    symbol=symbol,
-                    side=str(item.get("side", "")),
-                    shares=filled_shares,
-                    price=fill_price,
-                    commission=commission,
-                    pnl=pnl,
-                    strategy="kill_switch",
-                    metadata={"realized": True, "position_after": 0.0},
-                )
-                async with self._entry_lock:
-                    self._entry_prices.pop(symbol, None)
-                self._sl_triggered.pop(symbol, None)
-
-            if isinstance(self._broker, RiskManagedBroker) and self._broker._cb is not None:
-                self._broker._cb.trip(f"Manual kill switch: {reason}")
+            cb = self._circuit_breaker()
+            if cb is not None:
+                cb.trip(f"Manual kill switch: {reason}")
 
             self._take_equity_snapshot()
             self._invalidate_state_cache()
             await self._run_update_callback()
+            if error is not None:
+                self._kill_switch_reason = f"{reason} (incomplete: {error})"
+                self._invalidate_state_cache()
+                return {
+                    "status": "error",
+                    "message": str(error),
+                    "unflattened": dict(self._kill_switch_unflattened),
+                }
             logger.critical("KILL SWITCH ACTIVATED: %s", reason)
             return {
                 "status": "triggered",
                 "message": reason,
-                "closed_positions": len(closed),
+                "closed_positions": len({c["symbol"] for c in closed}),
             }
         except Exception as e:
             logger.exception("Kill switch activation failed: %s", e)
@@ -1513,7 +1621,7 @@ class TradingRunner:
         prices = self._get_prices()
         positions = self._broker.get_positions()
         cash = self._broker.get_cash()
-        equity = cash + sum(positions.get(s, 0) * prices.get(s, 0) for s in positions)
+        equity = float(self._broker.get_equity(prices))
         state = {
             "running": self._running, "bar_count": self._bar_count,
             "tick_count": self._tick_count, "cash": cash, "equity": equity,
@@ -1530,6 +1638,7 @@ class TradingRunner:
             "kill_switch_active": self._kill_switch_active,
             "kill_switch_reason": self._kill_switch_reason,
             "kill_switch_triggered_at": self._kill_switch_triggered_at,
+            "kill_switch_unflattened": dict(self._kill_switch_unflattened),
             "runtime_metrics": self.get_metrics(),
             "feed_health": self._safe_feed_health(),
             "feature_set_version": self._feature_engine.feature_set_version,
@@ -1541,7 +1650,7 @@ class TradingRunner:
         prices = self._get_prices()
         positions = self._broker.get_positions()
         cash = self._broker.get_cash()
-        equity = cash + sum(positions.get(s, 0) * prices.get(s, 0) for s in positions)
+        equity = float(self._broker.get_equity(prices))
 
         initial_cash = getattr(self._broker, "_initial_cash_stored", None)
         if initial_cash is None:
@@ -1632,6 +1741,7 @@ class TradingRunner:
             "kill_switch_active": self._kill_switch_active,
             "kill_switch_reason": self._kill_switch_reason,
             "kill_switch_triggered_at": self._kill_switch_triggered_at,
+            "kill_switch_unflattened": dict(self._kill_switch_unflattened),
             "runtime_metrics": self.get_metrics(),
             "feed_health": self._safe_feed_health(),
             "feature_set_version": self._feature_engine.feature_set_version,

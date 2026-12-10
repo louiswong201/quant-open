@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 from ..strategy.base_strategy import BaseStrategy
 from ..data.data_manager import DataManager
 from .config import BacktestConfig
-from .fill_simulator import CostModelFillSimulator
+from .fill_simulator import CostModelFillSimulator, exit_reference_price
 from .kernels import KERNEL_REGISTRY, config_to_kernel_costs, eval_kernel, eval_kernel_detailed
 from .manifest import build_run_manifest
 from .order_manager import DefaultOrderManager
@@ -128,14 +128,19 @@ def _prepare_bar_data(df: pd.DataFrame, vol_window: int) -> BarData:
 def _align_multi_symbol_data(
     data_by_symbol: Dict[str, pd.DataFrame],
 ) -> Tuple[pd.DatetimeIndex, Dict[str, pd.DataFrame]]:
-    """Inner-join alignment of multi-symbol data on dates."""
+    """Inner-join alignment of multi-symbol data on UTC timestamps.
+
+    Every symbol has a row at every common timestamp, so nothing is filled:
+    indicator warm-up NaNs stay NaN instead of being back-filled from later
+    rows.
+    """
     if not data_by_symbol:
         return pd.DatetimeIndex([]), {}
     common_index: Optional[pd.DatetimeIndex] = None
     for df in data_by_symbol.values():
         if df is None or df.empty or "date" not in df.columns:
             continue
-        idx = pd.DatetimeIndex(pd.to_datetime(df["date"])).sort_values()
+        idx = pd.DatetimeIndex(pd.to_datetime(df["date"], utc=True)).unique().sort_values()
         common_index = idx if common_index is None else common_index.intersection(idx)
     if common_index is None or len(common_index) == 0:
         return pd.DatetimeIndex([]), {}
@@ -144,10 +149,22 @@ def _align_multi_symbol_data(
         if df is None or df.empty:
             continue
         tmp = df.copy()
-        tmp["date"] = pd.to_datetime(tmp["date"])
+        tmp["date"] = pd.to_datetime(tmp["date"], utc=True)
         tmp = tmp.set_index("date", drop=True).sort_index()
-        aligned[sym] = tmp.reindex(common_index).ffill().bfill().loc[common_index].reset_index()
+        tmp = tmp[~tmp.index.duplicated(keep="last")]
+        aligned[sym] = tmp.reindex(common_index).rename_axis("date").reset_index()
     return common_index, aligned
+
+
+def _shrink_buy_to_cash(fill: Any, portfolio: PortfolioTracker, config: BacktestConfig) -> bool:
+    """Cut an engine-sized buy down to what the cash covers at its fill price."""
+    shares = portfolio.affordable_buy_shares(fill.exec_price)
+    if shares <= 0:
+        return False
+    fill.exec_shares = shares
+    fill.commission = config.commission_buy(fill.exec_price * shares)
+    fill.order.filled_shares = shares
+    return True
 
 
 class BacktestEngine:
@@ -297,11 +314,16 @@ class BacktestEngine:
         # Config locals hoisted out of the loop
         _allow_short = self.config.allow_short
         _market_fill_next_open = (self.config.market_fill_mode == "next_open")
-        _auto_sizing = self.config.auto_position_sizing
-        _auto_pf = self.config.default_position_fraction
-        _auto_lev = self.config.leverage
+        _size_fraction = (
+            self.config.default_position_fraction if self.config.auto_position_sizing
+            else self.config.position_fraction
+        )
         _allow_frac = self.config.allow_fractional_shares
-        _sl_slip = self.config.stop_loss_slippage_pct
+        # Portfolio-construction weights scale engine-sized orders per symbol.
+        _pc_weight_map: Optional[Dict[str, float]] = (
+            {s: 1.0 / n_syms for s in sym_list_ordered} if _portfolio_constructor is not None else None
+        )
+        _engine_sized: set = set()
 
         for i in range(n):
             current_date = pd.Timestamp(dates[i])
@@ -328,6 +350,9 @@ class BacktestEngine:
                         if fill.order.side == OrderSide.BUY:
                             if not portfolio.can_afford(
                                 fill.exec_price, fill.exec_shares, fill.commission
+                            ) and not (
+                                fill.order.order_id in _engine_sized
+                                and _shrink_buy_to_cash(fill, portfolio, self.config)
                             ):
                                 fill.order.status = OrderStatus.CANCELLED
                                 continue
@@ -357,13 +382,8 @@ class BacktestEngine:
                         order_type=OrderType.MARKET, bar_index=i, date=current_date,
                         order_id=f"auto_{ac.get('reason', 'close')}_{i}_{ac_sym}",
                     )
-                    ref_px = current_prices.get(ac_sym, 0.0)
+                    ref_px = exit_reference_price(ac, current_prices.get(ac_sym, 0.0), self.config)
                     reason = ac.get("reason", "")
-                    if reason in ("stop_loss", "take_profit", "trailing_stop"):
-                        if ac_side == OrderSide.SELL:
-                            ref_px *= (1.0 - _sl_slip)
-                        else:
-                            ref_px *= (1.0 + _sl_slip)
                     ac_bar = bar_data_map.get(ac_sym)
                     if ac_bar is None:
                         logger.warning("No bar data for symbol '%s' at bar %d, skipping fill", ac_sym, i)
@@ -371,6 +391,7 @@ class BacktestEngine:
                     ac_fill = fill_sim.execute_market(
                         ac_order, ref_px, ac_bar, i, current_date,
                         is_liquidation=(reason == "liquidation"),
+                        info_index=max(i - 1, 0),
                     )
                     if ac_fill:
                         portfolio.apply_fill(ac_fill)
@@ -413,7 +434,7 @@ class BacktestEngine:
                             _c = bar_data_map[_sym].close[:i+1]
                             _ret_slice[:, _si] = np.diff(_c[:i+1]) / np.maximum(_c[:i], 1e-10)
                         _pc_weights = _portfolio_constructor.compute_weights(_ret_slice, i)
-                        # Store weights for signal processing (could scale position sizing)
+                        _pc_weight_map = dict(zip(sym_list_ordered, (float(w) for w in _pc_weights)))
                 except Exception as exc:
                     logger.warning("Portfolio construction failed at bar %d: %s", i, exc)
                     # Keep previous weights
@@ -437,15 +458,15 @@ class BacktestEngine:
 
                 sym = sig.get("symbol") or (symbol_list[0] if single else "")
                 raw_shares = sig.get("shares") or 0
-
-                if _auto_sizing and (not raw_shares or float(raw_shares) <= 0):
-                    # Use CASH (not portfolio_value) to prevent sizing on unrealized gains
-                    available_capital = portfolio._cash
-                    px = current_prices.get(sym, 0.0)
-                    if px > 0 and available_capital > 0:
-                        raw_shares = (available_capital * _auto_pf * _auto_lev) / px
-                    else:
-                        raw_shares = 0
+                engine_sized = not raw_shares or float(raw_shares) <= 0
+                if engine_sized:
+                    weight = (
+                        _pc_weight_map.get(sym, 0.0) * _size_fraction
+                        if _pc_weight_map is not None else None
+                    )
+                    raw_shares = portfolio.size_signal(
+                        action, sym, current_prices.get(sym, 0.0), weight=weight,
+                    )
 
                 shares = float(raw_shares) if _allow_frac else int(raw_shares)
                 if sym not in current_prices or shares <= 0:
@@ -488,6 +509,8 @@ class BacktestEngine:
                     tif_bars=sig.get("tif_bars"),
                     order_id=sig.get("order_id"),
                 )
+                if engine_sized:
+                    _engine_sized.add(order.order_id)
 
                 if order_type == OrderType.MARKET and not _market_fill_next_open:
                     fill = fill_sim.execute_market(
@@ -497,7 +520,7 @@ class BacktestEngine:
                         if side == OrderSide.BUY:
                             if portfolio.can_afford(
                                 fill.exec_price, fill.exec_shares, fill.commission
-                            ):
+                            ) or (engine_sized and _shrink_buy_to_cash(fill, portfolio, self.config)):
                                 portfolio.apply_fill(fill)
                                 _batch_filled_ids.append(order.order_id)
                                 fills_this_bar = True
@@ -616,8 +639,9 @@ class BacktestEngine:
         costs = config_to_kernel_costs(self.config)
         ret_pct, max_dd_pct, n_trades, eq, _fpos, _ = eval_kernel_detailed(
             kernel_name, kernel_params, c, o, h, l,
-            costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-            costs["dc"], costs["sl"], costs["pfrac"], costs["sl_slip"],
+            costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"],
+            dc_short=costs["dc_short"], sl=costs["sl"], pfrac=costs["pfrac"],
+            sl_slip=costs["sl_slip"],
         )
 
         n = len(c)
@@ -629,7 +653,10 @@ class BacktestEngine:
         if n > 1:
             dr[1:] = np.diff(pv) / np.where(pv[:-1] > 0, pv[:-1], 1.0)
 
-        dates = pd.to_datetime(data["date"]).values if "date" in data.columns else np.arange(n)
+        dates = (
+            pd.DatetimeIndex(pd.to_datetime(data["date"], utc=True)).tz_convert(None).to_numpy()
+            if "date" in data.columns else np.arange(n)
+        )
 
         cumulative_returns = (pv - ic) / ic
 
@@ -693,7 +720,7 @@ class BacktestEngine:
             data = data.copy()
             data = self.data_manager.calculate_indicators(data)
             data.attrs["symbol"] = symbol_list[0]
-            dates = pd.to_datetime(data["date"]).values
+            dates = pd.DatetimeIndex(pd.to_datetime(data["date"], utc=True)).tz_convert(None).to_numpy()
             data_by_symbol = {symbol_list[0]: data}
         else:
             data_by_symbol = {}
@@ -717,7 +744,7 @@ class BacktestEngine:
             if len(common_index) == 0:
                 raise ValueError("No common trading dates across symbols")
             data_by_symbol = aligned
-            dates = common_index.values
+            dates = common_index.tz_convert(None).to_numpy()
 
         n = len(dates)
         min_lb = strategy.min_lookback

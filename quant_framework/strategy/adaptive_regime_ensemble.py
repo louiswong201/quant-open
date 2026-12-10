@@ -319,7 +319,7 @@ class AdaptiveRegimeEnsemble(BaseStrategy):
         # Entry
         if holdings == 0 and score > self.entry_threshold:
             self._trailing_stop[symbol] = price - self.atr_stop_mult * atr_val
-            return {"action": "buy", "symbol": symbol}
+            return {"action": "buy", "symbol": symbol, "shares": self._inverse_vol_size(price, yz_vol)}
 
         # Signal-based exit
         if holdings > 0 and score < -self.exit_threshold:

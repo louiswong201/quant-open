@@ -890,6 +890,14 @@ def create_app(
         state = get_state()
         active = bool(state.get("kill_switch_active", False))
         reason = str(state.get("kill_switch_reason", "") or "")
+        unflattened = state.get("kill_switch_unflattened") or {}
+        if active and unflattened and trigger_kill_switch is not None:
+            return (
+                f"Kill switch INCOMPLETE — still open: {', '.join(sorted(unflattened))}. {reason}".strip(),
+                {"color": _RED, "fontWeight": "700"},
+                "Retry Kill Switch",
+                False,
+            )
         if active:
             return (
                 f"Kill switch active. Trading halted. {reason}".strip(),
@@ -1173,13 +1181,47 @@ def create_app(
     return app
 
 
+def require_basic_auth(app: "dash.Dash", username: str, password: str) -> None:
+    """Require HTTP basic auth on every request, including Dash callbacks
+    (the kill-switch button is one)."""
+    import hmac
+
+    from flask import Response, request
+
+    @app.server.before_request
+    def _check_auth():
+        auth = request.authorization
+        ok = (
+            auth is not None
+            and hmac.compare_digest(auth.username or "", username)
+            and hmac.compare_digest(auth.password or "", password)
+        )
+        if not ok:
+            return Response("Authentication required", 401,
+                            {"WWW-Authenticate": 'Basic realm="quant-open dashboard"'})
+        return None
+
+
 def run_dashboard_thread(
     app: "dash.Dash",
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8050,
     debug: bool = False,
+    password: str | None = None,
+    username: str = "admin",
 ) -> threading.Thread:
-    """Launch the Dash app in a daemon thread (non-blocking)."""
+    """Launch the Dash app in a daemon thread (non-blocking).
+
+    Binds to localhost by default: the dashboard can trigger the kill switch.
+    Binding another interface requires ``password`` (HTTP basic auth).
+    """
+    if password:
+        require_basic_auth(app, username, password)
+    elif host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(
+            f"Refusing to serve the dashboard on {host} without a password; "
+            "pass password=... (or bind 127.0.0.1)"
+        )
     t = threading.Thread(
         target=lambda: app.run(host=host, port=port, debug=debug, use_reloader=False),
         daemon=True,

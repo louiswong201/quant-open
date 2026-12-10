@@ -68,37 +68,37 @@ def _vpin_numba(
 
     Simplified bar-level approximation:
       1. Classify each bar's volume as buy/sell using close vs previous close.
-      2. Accumulate into volume buckets of equal size.
+      2. Accumulate into volume buckets.  A bucket closes once it holds
+         1/n_buckets of the volume traded up to and including the current
+         bar, so the bucket size never depends on later bars.
       3. VPIN = abs(buy_vol - sell_vol) / total_vol per bucket.
 
-    The result is assigned to the last bar of each bucket.
+    The result is assigned to the bar that completes each bucket; the
+    trailing incomplete bucket is not emitted.  Early buckets are short
+    (often a single bar, giving 1.0) until enough volume has accumulated.
+    Must stay identical to ``quant_core.rust_vpin``.
     """
     n = len(close)
     out = np.full(n, np.nan, dtype=np.float64)
     if n < 2 or n_buckets <= 0:
         return out
 
-    total_vol = 0.0
-    for i in range(n):
-        total_vol += volume[i]
-    bucket_size = total_vol / n_buckets if n_buckets > 0 else total_vol
-
-    if bucket_size <= 0:
-        return out
-
+    cum_vol = volume[0]
     buy_vol = 0.0
     sell_vol = 0.0
     bucket_vol = 0.0
 
     for i in range(1, n):
         v = volume[i]
+        cum_vol += v
         if close[i] >= close[i - 1]:
             buy_vol += v
         else:
             sell_vol += v
         bucket_vol += v
 
-        if bucket_vol >= bucket_size:
+        bucket_size = cum_vol / n_buckets
+        if bucket_size > 0 and bucket_vol >= bucket_size:
             total = buy_vol + sell_vol
             if total > 0:
                 out[i] = abs(buy_vol - sell_vol) / total
@@ -107,11 +107,6 @@ def _vpin_numba(
             buy_vol = 0.0
             sell_vol = 0.0
             bucket_vol = 0.0
-
-    # Emit final incomplete bucket
-    if bucket_vol > 0 and (buy_vol + sell_vol) > 0:
-        total = buy_vol + sell_vol
-        out[n - 1] = abs(buy_vol - sell_vol) / total
 
     return out
 

@@ -7,6 +7,8 @@ This is the single entry point for all strategy operations:
   - quick_backtest: one-liner for research notebooks
 
 All execution goes through Rust's execute_signals() — one path, one truth.
+Rust-native strategies produce the targets of their coupled kernel under the
+same costs, so executing them reproduces ``kernels.eval_kernel`` exactly.
 """
 
 from __future__ import annotations
@@ -116,13 +118,15 @@ def _prepare_arrays(data) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarra
     raise TypeError(f"data must be DataFrame or dict, got {type(data)}")
 
 
-def _costs_tuple(config: Optional[BacktestConfig] = None) -> tuple:
-    """Convert BacktestConfig to the flat cost params Rust expects."""
+_COST_KEYS = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
+
+
+def _costs(config: Optional[BacktestConfig] = None) -> Dict[str, float]:
+    """Convert BacktestConfig to the cost keyword arguments Rust expects."""
     if config is None:
         config = BacktestConfig.crypto()
     co = config_to_kernel_costs(config)
-    return (co["sb"], co["ss"], co["cm"], co["lev"],
-            co["dc"], co["dc_short"], co["sl"], co["pfrac"], co["sl_slip"])
+    return {k: co[k] for k in _COST_KEYS}
 
 
 # ── Core API ────────────────────────────────────────────────────────
@@ -147,7 +151,7 @@ def backtest(
         detailed: If True, return equity curve and positions
     """
     c, o, h, l = _prepare_arrays(data)
-    costs = _costs_tuple(config)
+    costs = _costs(config)
     params_list = list(float(p) for p in params)
 
     # Generate signals
@@ -157,7 +161,7 @@ def backtest(
     spec, signal_fn = entry
 
     if spec.is_rust and _HAS_RUST:
-        signals = np.array(_rust_generate_signals(name, params_list, c, o, h, l))
+        signals = np.array(_rust_generate_signals(name, params_list, c, o, h, l, **costs))
     elif signal_fn is not None:
         signals = signal_fn(c, o, h, l, tuple(params_list))
         if not isinstance(signals, np.ndarray) or signals.dtype != np.int8:
@@ -168,7 +172,7 @@ def backtest(
     # Execute through Rust
     if detailed and _HAS_RUST:
         eq_arr, ret, dd, nt, pos_arr = _rust_execute_detailed(
-            signals, c, o, h, l, *costs)
+            signals, c, o, h, l, **costs)
         eq = np.array(eq_arr)
         pos = np.array(pos_arr)
         bpy = getattr(config or BacktestConfig.crypto(), "bars_per_year", 252.0)
@@ -180,7 +184,7 @@ def backtest(
                 sharpe = float(mu / sigma * np.sqrt(bpy))
         return BacktestResult(ret, dd, nt, eq, pos, sharpe)
     elif _HAS_RUST:
-        ret, dd, nt = _rust_execute(signals, c, o, h, l, *costs)
+        ret, dd, nt = _rust_execute(signals, c, o, h, l, **costs)
         return BacktestResult(ret, dd, nt)
     else:
         raise RuntimeError("quant_core not available for execution")
@@ -205,7 +209,7 @@ def scan(
         param_grid: Custom grid. If None, uses strategy's default grid.
     """
     c, o, h, l = _prepare_arrays(data)
-    costs = _costs_tuple(config)
+    costs = _costs(config)
 
     entry = _get_strategy(name)
     if entry is None:
@@ -220,7 +224,7 @@ def scan(
     if spec.is_rust and _HAS_RUST:
         # Full Rust path: rayon parallel
         bi, bs, br, bd, bnt, cnt = _rust_scan(
-            name, grid_as_lists, c, o, h, l, *costs)
+            name, grid_as_lists, c, o, h, l, **costs)
         best_params = tuple(param_grid[bi]) if bi < len(param_grid) else None
         return ScanResult(bi, bs, br, bd, bnt, cnt, best_params)
     elif signal_fn is not None and _HAS_RUST:
@@ -231,7 +235,7 @@ def scan(
             signals = signal_fn(c, o, h, l, tuple(float(x) for x in params))
             if not isinstance(signals, np.ndarray) or signals.dtype != np.int8:
                 signals = np.asarray(signals, dtype=np.int8)
-            ret, dd, nt = _rust_execute(signals, c, o, h, l, *costs)
+            ret, dd, nt = _rust_execute(signals, c, o, h, l, **costs)
             s = ret / max(dd, 1.0) * (min(nt, 20) / 20.0)
             if s > best_score:
                 best_idx, best_score = k, s
@@ -251,6 +255,9 @@ def live_signal(
 ) -> int:
     """Get the current target position for live trading.
 
+    The target decided at the window's last close — the position ``backtest``
+    with the same ``config`` (default: crypto) holds from the next open.
+
     Returns: +1 (long), -1 (short), 0 (flat)
     """
     c, o, h, l = _prepare_arrays(window)
@@ -262,7 +269,7 @@ def live_signal(
     spec, signal_fn = entry
 
     if spec.is_rust and _HAS_RUST:
-        return int(_rust_live_signal(name, params_list, c, o, h, l))
+        return int(_rust_live_signal(name, params_list, c, o, h, l, **_costs(config)))
     elif signal_fn is not None:
         signals = signal_fn(c, o, h, l, tuple(params_list))
         return int(signals[-1]) if len(signals) > 0 else 0
@@ -288,7 +295,7 @@ def quick_backtest(
         result = quick_backtest(my_signal, data, params=(20,))
     """
     c, o, h, l = _prepare_arrays(data)
-    costs = _costs_tuple(config)
+    costs = _costs(config)
 
     signals = signal_fn(c, o, h, l, tuple(float(p) for p in params))
     if not isinstance(signals, np.ndarray) or signals.dtype != np.int8:
@@ -296,7 +303,7 @@ def quick_backtest(
 
     if _HAS_RUST:
         eq_arr, ret, dd, nt, pos_arr = _rust_execute_detailed(
-            signals, c, o, h, l, *costs)
+            signals, c, o, h, l, **costs)
         eq = np.array(eq_arr)
         bpy = getattr(config or BacktestConfig.crypto(), "bars_per_year", 252.0)
         bar_rets = np.diff(eq) / np.maximum(eq[:-1], 1e-10)

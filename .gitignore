@@ -19,6 +19,9 @@ wheels/
 env/
 venv/
 
+# API keys (default path of broker.credentials.CredentialManager)
+config/credentials.yaml
+
 # IDE
 .idea/
 .vscode/

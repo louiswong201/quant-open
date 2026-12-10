@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,9 +12,15 @@ import pandas as pd
 from .kernels import (
     _equity_from_fused_positions,
     config_to_kernel_costs,
-    eval_kernel_position_series,
+    eval_kernel_targets,
 )
-from .config import BacktestConfig
+from .config import (
+    BacktestConfig,
+    _BARS_PER_DAY_CRYPTO,
+    _BARS_PER_DAY_STOCK,
+    _BARS_PER_YEAR_CRYPTO,
+    _BARS_PER_YEAR_STOCK,
+)
 from .robust_scan import (
     DEFAULT_WF_WINDOWS,
     perturb_ohlc,
@@ -94,9 +101,46 @@ def _extract_timestamps(data) -> np.ndarray:
     raise TypeError(f"Cannot extract timestamps from {type(data)}")
 
 
+def _bar_close_times(ts: np.ndarray) -> np.ndarray:
+    """Close time of each bar: its (open) timestamp plus the typical bar spacing."""
+    ts = np.asarray(ts, dtype=np.float64)
+    if len(ts) < 2:
+        return ts.copy()
+    return ts + float(np.median(np.diff(ts)))
+
+
+def _config_for_interval(config: BacktestConfig, interval: str) -> BacktestConfig:
+    """``config`` re-targeted to ``interval`` (bar counts follow); costs and
+    risk settings are kept."""
+    if config.interval == interval:
+        return config
+    crypto = str(config.asset_class).startswith("crypto")
+    bpy = (_BARS_PER_YEAR_CRYPTO if crypto else _BARS_PER_YEAR_STOCK).get(interval, config.bars_per_year)
+    bpd = (_BARS_PER_DAY_CRYPTO if crypto else _BARS_PER_DAY_STOCK).get(interval, config.bars_per_day)
+    return dataclasses.replace(
+        config, interval=interval, bars_per_year=float(bpy), bars_per_day=float(bpd),
+    )
+
+
+def _tf_targets(strat_name: str, params: tuple, ohlc: Tuple[np.ndarray, ...],
+                config: BacktestConfig) -> np.ndarray:
+    """Kernel targets of one timeframe: decided at each of its bar closes."""
+    c, o, h, l = ohlc
+    k = config_to_kernel_costs(config)
+    return np.asarray(eval_kernel_targets(
+        strat_name, params, c, o, h, l,
+        k["sb"], k["ss"], k["cm"], k["lev"], k["dc"],
+        dc_short=k.get("dc_short", 0.0), sl=k["sl"], pfrac=k["pfrac"], sl_slip=k["sl_slip"],
+    ), dtype=np.int64)
+
+
 def _forward_fill_to_grid(fine_ts: np.ndarray, coarse_ts: np.ndarray,
                           coarse_pos: np.ndarray) -> np.ndarray:
-    """Forward-fill coarse-TF positions onto a finer-TF timestamp grid."""
+    """For each fine time, the value of the latest coarse time at or before it.
+
+    Callers pass bar *close* times on both sides, so a coarse target reaches
+    only the fine bars that close at or after the coarse bar's close.
+    """
     if len(coarse_ts) == 0 or len(coarse_pos) == 0:
         return np.zeros(len(fine_ts), dtype=np.int64)
     indices = np.searchsorted(coarse_ts, fine_ts, side="right") - 1
@@ -204,13 +248,7 @@ def backtest_multi_tf(
     )
     finest = sorted_intervals[0]
 
-    if config.interval != finest:
-        config = BacktestConfig.crypto(
-            leverage=config.leverage,
-            stop_loss_pct=config.stop_loss_pct,
-            interval=finest,
-        )
-
+    config = _config_for_interval(config, finest)
     costs = config_to_kernel_costs(config)
 
     tf_ohlc: Dict[str, Tuple[np.ndarray, ...]] = {}
@@ -220,36 +258,23 @@ def backtest_multi_tf(
     for iv in sorted_intervals:
         strat_name, params = tf_configs[iv]
         data = tf_data[iv]
-        c, o, h, l = _parse_data(data)
-        ts = _extract_timestamps(data)
-        tf_ohlc[iv] = (c, o, h, l)
-        tf_ts[iv] = ts
-
-        iv_config = BacktestConfig.crypto(
-            leverage=config.leverage,
-            stop_loss_pct=config.stop_loss_pct,
-            interval=iv,
+        tf_ohlc[iv] = _parse_data(data)
+        tf_ts[iv] = _extract_timestamps(data)
+        tf_pos_raw[iv] = _tf_targets(
+            strat_name, params, tf_ohlc[iv], _config_for_interval(config, iv),
         )
-        iv_costs = config_to_kernel_costs(iv_config)
-
-        pos_series = eval_kernel_position_series(
-            strat_name, params, c, o, h, l,
-            iv_costs["sb"], iv_costs["ss"], iv_costs["cm"], iv_costs["lev"],
-            iv_costs["dc"], iv_costs.get("dc_short", 0.0),
-            iv_costs["sl"], iv_costs["pfrac"], iv_costs["sl_slip"],
-        )
-        tf_pos_raw[iv] = pos_series
 
     fine_ts = tf_ts[finest]
     fine_c, fine_o, fine_h, fine_l = tf_ohlc[finest]
 
+    fine_close = _bar_close_times(fine_ts)
     tf_pos_aligned: Dict[str, np.ndarray] = {}
     for iv in sorted_intervals:
         if iv == finest:
             tf_pos_aligned[iv] = tf_pos_raw[iv]
         else:
             tf_pos_aligned[iv] = _forward_fill_to_grid(
-                fine_ts, tf_ts[iv], tf_pos_raw[iv],
+                fine_close, _bar_close_times(tf_ts[iv]), tf_pos_raw[iv],
             )
 
     if mode == "trend_filter":
@@ -328,32 +353,19 @@ def compute_fused_positions(
     for iv in sorted_intervals:
         strat_name, params = tf_configs[iv]
         data = tf_data[iv]
-        c, o, h, l = _parse_data(data)
-        ts = _extract_timestamps(data)
-        tf_ts[iv] = ts
-
-        iv_config = BacktestConfig.crypto(
-            leverage=config.leverage,
-            stop_loss_pct=config.stop_loss_pct,
-            interval=iv,
+        tf_ts[iv] = _extract_timestamps(data)
+        tf_pos_raw[iv] = _tf_targets(
+            strat_name, params, _parse_data(data), _config_for_interval(config, iv),
         )
-        iv_costs = config_to_kernel_costs(iv_config)
-        pos_series = eval_kernel_position_series(
-            strat_name, params, c, o, h, l,
-            iv_costs["sb"], iv_costs["ss"], iv_costs["cm"], iv_costs["lev"],
-            iv_costs["dc"], iv_costs.get("dc_short", 0.0),
-            iv_costs["sl"], iv_costs["pfrac"], iv_costs["sl_slip"],
-        )
-        tf_pos_raw[iv] = pos_series
 
-    fine_ts = tf_ts[finest]
+    fine_close = _bar_close_times(tf_ts[finest])
     tf_pos_aligned: Dict[str, np.ndarray] = {}
     for iv in sorted_intervals:
         if iv == finest:
             tf_pos_aligned[iv] = tf_pos_raw[iv]
         else:
             tf_pos_aligned[iv] = _forward_fill_to_grid(
-                fine_ts, tf_ts[iv], tf_pos_raw[iv],
+                fine_close, _bar_close_times(tf_ts[iv]), tf_pos_raw[iv],
             )
 
     if mode == "trend_filter":
@@ -444,13 +456,13 @@ def wfo_multi_tf(
     if not oos_rets:
         return {
             "oos_ret": 0.0, "oos_dd": 0.0, "oos_trades": 0,
-            "sharpe": 0.0, "dsr_p": 1.0, "mc_pct_positive": 0.0,
+            "sharpe": 0.0, "dsr_p": 0.0, "mc_pct_positive": 0.0,
             "wf_score": -1e18,
         }
 
     # Stitch OOS metrics
     stitched_ret, stitched_dd, stitched_nt = stitched_oos_metrics(
-        oos_rets, oos_dds, oos_nts,
+        oos_rets, oos_dds, oos_nts, equity_segments=oos_eqs or None,
     )
 
     # Real Sharpe from stitched equity
@@ -479,7 +491,7 @@ def wfo_multi_tf(
 
     # DSR
     n_trials = 500  # multi-TF combos tested
-    dsr_p = deflated_sharpe(sharpe, n_trials, oos_total_bars)
+    dsr_p = deflated_sharpe(sharpe, n_trials, oos_total_bars, bars_per_year=bpy)
 
     # MC perturbation on last OOS window
     mc_pct_positive = 0.0

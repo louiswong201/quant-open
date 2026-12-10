@@ -17,10 +17,23 @@ logger = logging.getLogger(__name__)
 class KellyResult:
     full_kelly: float         # Optimal fraction (can be > 1 = leveraged)
     half_kelly: float         # Conservative: full/2
-    dd_target_kelly: float    # Fraction targeting a specific max DD
+    dd_target_kelly: float    # Fraction whose expected drawdown is target_max_dd
     expected_growth: float    # Log-optimal growth rate at full Kelly
-    expected_dd_full: float   # Expected max DD at full Kelly
-    expected_dd_half: float   # Expected max DD at half Kelly
+    expected_dd_full: float   # Expected drawdown at full Kelly (see kelly_fraction)
+    expected_dd_half: float   # Expected drawdown at half Kelly
+
+
+def _expected_drawdown(kelly_multiple: float) -> float:
+    """Expected drawdown when betting ``kelly_multiple`` times the Kelly fraction.
+
+    For continuous (log-normal) returns, wealth ever falls to a fraction x of
+    its current level with probability x^(2/c - 1) (Thorp 2006), which is
+    also the long-run distribution of the drawdown from the running peak.
+    Its mean decline is c/2; at c >= 2 growth is not positive and losses are
+    eventually total.
+    """
+    return min(abs(kelly_multiple) / 2.0, 1.0)
+
 
 def kelly_fraction(
     mean_return: float,
@@ -29,32 +42,37 @@ def kelly_fraction(
     max_leverage: float = 3.0,
     target_max_dd: float = 0.25,
 ) -> KellyResult:
-    """Compute Kelly fraction for a single strategy/asset."""
+    """Compute Kelly fraction for a single strategy/asset.
+
+    ``expected_dd_*`` are the expected drawdowns of :func:`_expected_drawdown`
+    (0.5 at full Kelly, 0.25 at half Kelly before leverage caps), and
+    ``dd_target_kelly`` is the fraction whose expected drawdown equals
+    ``target_max_dd``, never more than full Kelly.
+    """
     if volatility < 1e-10:
         return KellyResult(0, 0, 0, 0, 0, 0)
 
     excess = mean_return - risk_free_rate
-    full = excess / (volatility ** 2)
-    full = np.clip(full, -max_leverage, max_leverage)
+    optimal = excess / (volatility ** 2)
+    full = np.clip(optimal, -max_leverage, max_leverage)
     half = full / 2.0
 
     # Growth rate: g = μf - σ²f²/2
     growth = excess * full - 0.5 * (volatility ** 2) * (full ** 2)
 
-    # Expected max DD ≈ 2σ²f / μ (for continuous case)
-    dd_full = 2 * (volatility ** 2) * abs(full) / max(abs(excess), 1e-10)
-    dd_half = 2 * (volatility ** 2) * abs(half) / max(abs(excess), 1e-10)
-
-    # DD-targeting Kelly: find f such that expected DD = target
-    # DD ≈ 2σ²f/μ = target → f = target*μ / (2σ²)
-    dd_kelly = target_max_dd * abs(excess) / (2 * volatility ** 2)
+    if abs(optimal) < 1e-12:
+        dd_full = dd_half = dd_kelly = 0.0
+    else:
+        dd_full = _expected_drawdown(full / optimal)
+        dd_half = _expected_drawdown(half / optimal)
+        dd_kelly = min(2.0 * target_max_dd, 1.0) * abs(optimal)
     dd_kelly = np.clip(dd_kelly, 0, max_leverage)
 
     return KellyResult(
         full_kelly=float(full), half_kelly=float(half),
         dd_target_kelly=float(dd_kelly), expected_growth=float(growth),
-        expected_dd_full=float(min(dd_full, 1.0)),
-        expected_dd_half=float(min(dd_half, 1.0)),
+        expected_dd_full=float(dd_full),
+        expected_dd_half=float(dd_half),
     )
 
 def multi_asset_kelly(

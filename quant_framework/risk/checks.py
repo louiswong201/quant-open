@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import datetime, timezone
 from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 import numpy as np
@@ -31,6 +32,31 @@ class RiskCheckResult(NamedTuple):
     rule: str
     details: str
     severity: str  # "CRITICAL" | "WARNING" | "INFO"
+
+
+def _signed_shares(signal: Dict[str, Any]) -> float:
+    shares = abs(float(signal.get("shares", 0) or 0))
+    action = str(signal.get("action", "")).lower()
+    if action in ("buy", "close_short"):
+        return shares
+    if action in ("sell", "close_long"):
+        return -shares
+    return 0.0
+
+
+def _positions_after(signal: Dict[str, Any], positions: Optional[Dict[str, float]]) -> Dict[str, float]:
+    after = {s: float(q) for s, q in (positions or {}).items()}
+    sym = signal.get("symbol", "")
+    if sym:
+        after[sym] = after.get(sym, 0.0) + _signed_shares(signal)
+    return after
+
+
+def _is_risk_reducing(signal: Dict[str, Any], positions: Optional[Dict[str, float]]) -> bool:
+    """True when the order only shrinks (or closes) the position it trades against."""
+    delta = _signed_shares(signal)
+    held = float((positions or {}).get(signal.get("symbol", ""), 0.0))
+    return delta != 0 and held * delta < 0 and abs(delta) <= abs(held) + 1e-12
 
 
 # ──────────────────────── Individual Checks ────────────────────────
@@ -76,15 +102,20 @@ class LeverageCheck:
 
     def check(self, signal: Dict[str, Any], *, positions: Dict[str, float] = None,
               current_prices: Dict[str, float] = None, nav: float = 0.0, **kw) -> RiskCheckResult:
-        if not positions or all(abs(v) < 1e-12 for v in (positions or {}).values()):
-            # No positions = no leverage risk, allow
-            return RiskCheckResult(True, self.name, "OK (no positions)", "INFO")
-        if nav <= 0 or not current_prices:
-            # Fail-closed: have positions but no NAV/prices → cannot verify leverage
+        """Leverage of the book *after* the order fills."""
+        after = _positions_after(signal, positions)
+        if all(abs(v) < 1e-12 for v in after.values()):
+            return RiskCheckResult(True, self.name, "OK (flat after order)", "INFO")
+        prices = dict(current_prices or {})
+        sym = signal.get("symbol", "")
+        if sym and float(signal.get("price", 0) or 0) > 0:
+            prices.setdefault(sym, float(signal["price"]))
+        if nav <= 0 or any(prices.get(s, 0) <= 0 for s, q in after.items() if abs(q) > 1e-12):
+            # Fail-closed: cannot value the resulting book
             return RiskCheckResult(False, self.name,
-                "BLOCKED: positions exist but NAV/prices unavailable for leverage check", "CRITICAL")
-        gross = sum(abs(qty * current_prices.get(sym, 0)) for sym, qty in positions.items())
-        leverage = gross / nav if nav > 0 else 0.0
+                "BLOCKED: NAV/prices unavailable for leverage check", "CRITICAL")
+        gross = sum(abs(qty * prices.get(s, 0)) for s, qty in after.items())
+        leverage = gross / nav
         if leverage > self.max_leverage:
             return RiskCheckResult(False, self.name,
                 f"Leverage {leverage:.2f} > limit {self.max_leverage:.2f}", "CRITICAL")
@@ -148,7 +179,7 @@ class DailyLossCheck:
         self._current_day: str = ""
 
     def check(self, signal: Dict[str, Any], *, nav: float = 0.0, **kw) -> RiskCheckResult:
-        today = kw.get("date", "")
+        today = str(kw.get("date") or datetime.now(timezone.utc).date().isoformat())
         if today != self._current_day:
             self._current_day = today
             self._day_start_nav = nav
@@ -387,7 +418,10 @@ class SelfTradeCheck:
         self._current_bar: int = -1
 
     def check(self, signal: Dict[str, Any], **kw) -> RiskCheckResult:
-        bar = kw.get("bar_index", 0)
+        # Without a bar index or bar time there is no "same bar" to compare.
+        bar = kw.get("bar_index", kw.get("bar_time"))
+        if bar is None:
+            return RiskCheckResult(True, self.name, "OK (no bar context)", "INFO")
         if bar != self._current_bar:
             self._bar_signals.clear()
             self._current_bar = bar
@@ -586,7 +620,14 @@ class PreTradeRiskManager:
         ]
 
     def validate(self, signal: Dict[str, Any], **context) -> RiskCheckResult:
-        """Run all checks. Return first CRITICAL failure or aggregate OK."""
+        """Run all checks. Return first CRITICAL failure or aggregate OK.
+
+        Orders that only reduce or close an existing position pass without
+        running the checks: every limit here bounds exposure, and refusing an
+        exit can only leave more of it.
+        """
+        if _is_risk_reducing(signal, context.get("positions")):
+            return RiskCheckResult(True, "RISK_REDUCING", "Reduces an existing position", "INFO")
         for check in self.checks:
             try:
                 result = check.check(signal, **context)

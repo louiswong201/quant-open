@@ -94,9 +94,11 @@ class MLStrategy(BaseStrategy):
             X = df[self.feature_cols].dropna()
             if len(X) < 30:
                 return
-            # Target: current-bar return direction (no lookahead)
-            returns = df["close"].pct_change()
-            y = np.sign(returns.reindex(X.index).dropna())
+            # Target: direction of the next bar's return, the move a signal at
+            # this bar's close trades.  The last row's label is not known yet,
+            # so shift(-1) leaves it NaN and it is dropped from training.
+            next_returns = df["close"].pct_change().shift(-1)
+            y = np.sign(next_returns.reindex(X.index).dropna())
             X = X.loc[y.index]
             if len(X) < 30:
                 return

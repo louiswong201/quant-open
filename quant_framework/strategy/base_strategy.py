@@ -89,8 +89,18 @@ class BaseStrategy(ABC):
         max_chars: int = 4000,
         as_of_date: Optional[pd.Timestamp] = None,
     ) -> str:
+        """RAG 上下文：只返回 as_of_date 之前发布的文档。
+
+        传入当前 bar 的 current_date。若本次调用和 provider（bind_as_of）都没有
+        as-of 日期则抛出 ValueError——不加过滤的检索在回测里会读到未来的文档。
+        """
         if self.rag_provider is None:
             return ""
+        if as_of_date is None and getattr(self.rag_provider, "as_of_date", None) is None:
+            raise ValueError(
+                "get_rag_context needs as_of_date (the current bar date) or a provider "
+                "bound with bind_as_of(); an unfiltered search leaks future documents"
+            )
         dt = as_of_date.to_pydatetime() if hasattr(as_of_date, "to_pydatetime") else as_of_date
         return self.rag_provider.get_context(
             query=query, symbol=symbol, top_k=top_k,

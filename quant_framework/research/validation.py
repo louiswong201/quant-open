@@ -8,8 +8,11 @@ in live trading.
 Implements:
   1. Deflated Sharpe Ratio (DSR) — accounts for multiple testing
   2. Walk-Forward Optimization (WFO) — rolling out-of-sample validation
-  3. Permutation Test — non-parametric significance test
-  4. Minimum Backtest Length (MinBTL) — required data for reliable inference
+  3. Stationary bootstrap test (``permutation_test``) — non-parametric
+     significance test
+  4. Minimum Track Record Length (MinTRL) — required data for reliable inference
+  5. Combinatorial Purged CV paths and the Probability of Backtest
+     Overfitting (CSCV) — how often the in-sample winner disappoints OOS
 
 References:
   - Bailey & Lopez de Prado (2014): "The Deflated Sharpe Ratio"
@@ -26,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import stats
+
+from ..analysis.performance import deflated_sharpe_probability, expected_max_sharpe
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +49,7 @@ class DSRResult:
     se_sharpe: float           # standard error of Sharpe
     skewness: float
     kurtosis: float
-    hac_adjustment: float      # Newey-West HAC factor
+    hac_adjustment: float      # always 1.0: no autocorrelation adjustment is applied
 
     def summary(self) -> str:
         status = "SIGNIFICANT" if self.is_significant else "NOT SIGNIFICANT"
@@ -85,7 +90,7 @@ class WFOResult:
 
 @dataclass(frozen=True)
 class PermutationResult:
-    """Permutation test result."""
+    """Result of :func:`stationary_bootstrap_test` (alias ``permutation_test``)."""
     observed_sharpe: float
     p_value: float
     n_permutations: int
@@ -97,11 +102,11 @@ class PermutationResult:
     def summary(self) -> str:
         status = "SIGNIFICANT" if self.is_significant else "NOT SIGNIFICANT"
         return (
-            f"Permutation Test [{status}]\n"
+            f"Stationary Bootstrap Test [{status}]\n"
             f"  Observed Sharpe:  {self.observed_sharpe:.4f}\n"
             f"  Null mean+/-std:  {self.null_sharpes_mean:.4f} +/- {self.null_sharpes_std:.4f}\n"
             f"  p-value:          {self.p_value:.6f}\n"
-            f"  Permutations:     {self.n_permutations}\n"
+            f"  Resamples:        {self.n_permutations}\n"
         )
 
 
@@ -111,22 +116,16 @@ class ValidationReport:
     dsr: Optional[DSRResult] = None
     wfo: Optional[WFOResult] = None
     permutation: Optional[PermutationResult] = None
-    min_btl_met: bool = True
+    min_btl_met: bool = True       # track record >= MinTRL (field names kept for compatibility)
     min_btl_required: int = 0
     min_btl_actual: int = 0
 
     @property
     def is_trustworthy(self) -> bool:
-        """Strategy passes ALL validation tests."""
-        checks = []
-        if self.dsr is not None:
-            checks.append(self.dsr.is_significant)
-        if self.wfo is not None:
-            checks.append(self.wfo.is_significant)
-        if self.permutation is not None:
-            checks.append(self.permutation.is_significant)
-        checks.append(self.min_btl_met)
-        return all(checks) and len(checks) >= 2
+        """At least two of the DSR, WFO and bootstrap tests were run, every
+        test run passed, and the track record is at least MinTRL long."""
+        tests = [t.is_significant for t in (self.dsr, self.wfo, self.permutation) if t is not None]
+        return len(tests) >= 2 and all(tests) and self.min_btl_met
 
     def summary(self) -> str:
         parts = ["=" * 60, "STRATEGY VALIDATION REPORT", "=" * 60]
@@ -156,27 +155,43 @@ def _sharpe_ratio(returns: np.ndarray, ann_factor: float = 252.0) -> float:
     return float(mu / sigma * np.sqrt(ann_factor))
 
 
+def _column_sharpes(returns: np.ndarray, ann_factor: float = 252.0) -> np.ndarray:
+    """Annualized Sharpe ratio (ddof=1) of every column of a T x N matrix."""
+    out = np.zeros(returns.shape[1])
+    if returns.shape[0] < 2:
+        return out
+    sigma = returns.std(axis=0, ddof=1)
+    ok = sigma >= 1e-14
+    out[ok] = returns.mean(axis=0)[ok] / sigma[ok] * np.sqrt(ann_factor)
+    return out
+
+
 def deflated_sharpe_ratio(
     returns: np.ndarray,
     n_trials: int = 1,
     ann_factor: float = 252.0,
     significance_level: float = 0.05,
+    trial_sharpes: Optional[Sequence[float]] = None,
 ) -> DSRResult:
     """Deflated Sharpe Ratio test (Bailey & Lopez de Prado, 2014).
 
-    Accounts for:
-      1. Non-normality (skewness and kurtosis of returns)
-      2. Multiple testing (n_trials strategies evaluated)
-      3. Autocorrelation (Newey-West HAC standard error)
+    H0: the true Sharpe is no better than the expected maximum Sharpe of
+    ``n_trials`` unskilled strategy variants. Corrects for non-normal returns
+    (skewness, kurtosis) and for selecting the best of ``n_trials``; see
+    :func:`quant_framework.analysis.performance.deflated_sharpe_probability`.
 
     Args:
         returns: Array of period returns (not annualized)
-        n_trials: Number of strategy variants tested (higher = stricter)
+        n_trials: Number of strategy variants tested (1 = no selection, i.e. PSR)
         ann_factor: Annualization factor (252 for daily, 2190 for 4h)
         significance_level: Threshold for significance (default 0.05)
+        trial_sharpes: Annualized Sharpe ratios of the variants tested; their
+            variance sets the spread of the null maximum. Without it the
+            variants are assumed independent and as long as ``returns``.
 
     Returns:
-        DSRResult with test statistics and significance decision
+        DSRResult; ``p_value`` is 1 - DSR, ``deflated_sharpe`` the annualized
+        Sharpe in excess of the expected maximum, ``kurtosis`` is excess.
     """
     returns = np.asarray(returns, dtype=np.float64)
     valid = returns[np.isfinite(returns)]
@@ -189,95 +204,37 @@ def deflated_sharpe_ratio(
             skewness=0.0, kurtosis=0.0, hac_adjustment=1.0,
         )
 
-    sr = _sharpe_ratio(valid, ann_factor)  # annualized Sharpe
+    sr = _sharpe_ratio(valid, ann_factor)
+    skew = float(stats.skew(valid))
+    kurt = float(stats.kurtosis(valid, fisher=False))
+    if not (math.isfinite(skew) and math.isfinite(kurt)):
+        skew, kurt = 0.0, 3.0
 
-    # Higher moments
-    skew = float(stats.skew(valid, bias=False))
-    kurt = float(stats.kurtosis(valid, bias=False))  # excess kurtosis
+    sr_variance = None
+    if trial_sharpes is not None and len(trial_sharpes) > 1:
+        sr_variance = float(np.var(np.asarray(trial_sharpes, dtype=np.float64), ddof=1))
+    var_per_period = 1.0 / (n - 1.0) if sr_variance is None else sr_variance / ann_factor
+    expected_max_sr = expected_max_sharpe(n_trials, var_per_period) * math.sqrt(ann_factor)
 
-    # Clamp extreme kurtosis: sparse returns (many zeros from idle strategy)
-    # produce kurtosis >> 10 which inflates se_base unreasonably.
-    # Cap at 10 (heavy-tailed but not pathological). This follows
-    # Harvey & Liu (2015) "Backtesting" which notes that kurtosis > 10
-    # is typically a data artifact, not a distributional feature.
-    kurt_clamped = max(-2.0, min(kurt, 10.0))
-
-    # Standard error of annualized Sharpe (Bailey & Lopez de Prado, 2014)
-    # Var[SR] = (1 + 0.5*SR^2 - skew*SR + (excess_kurt/4)*SR^2) / (n-1)
-    var_sr = (1.0 + 0.5 * sr**2 - skew * sr + kurt_clamped / 4.0 * sr**2) / max(n - 1, 1)
-    se_base = math.sqrt(max(var_sr, 1e-20))
-
-    # Newey-West HAC correction for autocorrelation
-    # Use data-driven bandwidth: compute first-order autocorrelation of returns,
-    # then scale. Avoids the mechanical (n/100)^0.222 formula which over-corrects
-    # for large n with sparse returns.
-    ac1 = 0.0
-    if n > 2:
-        v_dm = valid - valid.mean()
-        denom = float((v_dm * v_dm).sum())
-        if denom > 1e-20:
-            ac1 = float((v_dm[1:] * v_dm[:-1]).sum()) / denom
-            ac1 = max(-0.99, min(0.99, ac1))
-
-    # HAC factor based on actual autocorrelation (Andrews 1991):
-    # When ac1 ≈ 0 (no serial correlation), factor ≈ 1.0 (no correction needed).
-    # When ac1 > 0, factor increases standard error to account for non-independence.
-    if abs(ac1) < 0.02:
-        hac_factor = 1.0  # No meaningful autocorrelation — skip correction
-    else:
-        # Bartlett kernel with data-driven bandwidth = ceil(ac1 / (1-ac1))
-        bw = max(1, min(int(abs(ac1) / max(1.0 - abs(ac1), 0.01)), 20))
-        hac_factor = 1.0 + 2.0 * bw / max(n, 1) * min(n, 3 * bw)
-        hac_factor = max(1.0, min(hac_factor, 3.0))  # Cap at 3x to prevent blow-up
-    se_adjusted = se_base * math.sqrt(hac_factor)
-
-    # Expected maximum Sharpe under null (Gumbel approximation, BLP 2014 Eq. 6)
-    #
-    # IMPORTANT: n_trials should be the number of *effectively independent*
-    # trials, not the raw parameter count. When testing RSI with periods
-    # [14, 21, 33, 47, 61], the strategies are highly correlated (adjacent
-    # params produce nearly identical signals). The effective number of
-    # independent trials is much lower.
-    #
-    # Correction: n_eff ≈ 1 + (n_trials - 1) * (1 - avg_correlation)
-    # When params are highly correlated (avg_corr ≈ 0.9), n_eff ≈ 2 for n=12.
-    # When params are independent (avg_corr ≈ 0), n_eff = n_trials.
-    #
-    # Since we don't have the actual correlation between strategy variants,
-    # we use a conservative estimate: n_eff = sqrt(n_trials).
-    # This is standard in the multiple testing literature (Bonferroni-Simes
-    # effective tests) when tests are positively correlated.
-    if n_trials > 1:
-        # Harvey-Liu-Zhu 2016: correlation-adjusted effective trials
-        # Conservative assumption: avg pairwise correlation = 0.5 for unknown structure
-        avg_rho = 0.5  # Conservative default
-        # Effective number of independent trials (Šidák correction for correlated tests)
-        # See Bailey & Lopez de Prado (2014), eq. (6)
-        n_eff = max(2.0, 1.0 + (n_trials - 1.0) * (1.0 - avg_rho) / (1.0 + (n_trials - 1.0) * avg_rho))
-        euler_mascheroni = 0.5772156649
-        expected_max_sr = float(
-            (1.0 - euler_mascheroni) * stats.norm.ppf(1.0 - 1.0 / n_eff)
-            + euler_mascheroni * stats.norm.ppf(1.0 - 1.0 / (n_eff * math.e))
-        )
-    else:
-        expected_max_sr = 0.0
-
-    # Deflated test statistic: z = (observed_SR - E[max_SR]) / SE[SR]
-    z = (sr - expected_max_sr) / se_adjusted if se_adjusted > 1e-15 else 0.0
-    p_value = 1.0 - float(stats.norm.cdf(z))
-    deflated_sr = sr - expected_max_sr
+    sr_pp = sr / math.sqrt(ann_factor)
+    se_sharpe = math.sqrt(max(
+        (1.0 - skew * sr_pp + (kurt - 1.0) / 4.0 * sr_pp ** 2) / (n - 1.0), 0.0,
+    ) * ann_factor)
+    p_value = 1.0 - deflated_sharpe_probability(
+        sr, n, n_trials, sr_variance, skew, kurt, ann_factor,
+    )
 
     return DSRResult(
         observed_sharpe=sr,
-        deflated_sharpe=deflated_sr,
+        deflated_sharpe=sr - expected_max_sr,
         p_value=p_value,
         is_significant=p_value < significance_level,
         significance_level=significance_level,
         n_trials=n_trials,
-        se_sharpe=se_adjusted,
+        se_sharpe=se_sharpe,
         skewness=skew,
-        kurtosis=kurt,
-        hac_adjustment=hac_factor,
+        kurtosis=kurt - 3.0,
+        hac_adjustment=1.0,
     )
 
 
@@ -379,14 +336,17 @@ def walk_forward_optimization(
     )
 
 
-def permutation_test(
+def stationary_bootstrap_test(
     returns: np.ndarray,
     n_permutations: int = 1000,
     ann_factor: float = 252.0,
     significance_level: float = 0.05,
     seed: int = 42,
 ) -> PermutationResult:
-    """Permutation test via stationary block bootstrap.
+    """Bootstrap test of a zero mean return (stationary block bootstrap).
+
+    Also exported as ``permutation_test``, its historical name; nothing is
+    permuted, and ``n_permutations`` is the number of bootstrap resamples.
 
     Tests H0: "strategy has no skill under realistic temporal dependencies"
     Uses block resampling (not sign-flip) to preserve autocorrelation structure.
@@ -452,37 +412,45 @@ def permutation_test(
     )
 
 
-def minimum_backtest_length(
+permutation_test = stationary_bootstrap_test
+
+
+def minimum_track_record_length(
     observed_sharpe: float,
     skewness: float = 0.0,
     kurtosis: float = 3.0,
     significance_level: float = 0.05,
     ann_factor: float = 252.0,
+    benchmark_sharpe: float = 0.0,
 ) -> int:
-    """Minimum Backtest Length for reliable Sharpe inference.
+    """Minimum Track Record Length (Bailey & Lopez de Prado 2012).
 
-    Bailey & Lopez de Prado (2012): how many observations are needed
-    for the observed Sharpe to be statistically significant?
+    Number of return observations needed before the observed Sharpe is
+    significantly above ``benchmark_sharpe`` at ``significance_level``:
+
+        MinTRL = 1 + (1 - g3 SR + (g4 - 1) / 4 SR^2) (z_alpha / (SR - SR*))^2
+
+    with per-period Sharpe ratios, skewness ``g3`` and *raw* kurtosis ``g4``
+    (3 for normal returns). Also exported as ``minimum_backtest_length``, its
+    historical name; MinBTL proper is the different multiple-testing bound
+    of Bailey et al. (2014).
 
     Returns:
-        Minimum number of return observations needed
+        Minimum number of return observations needed (999999 when the
+        observed Sharpe does not exceed the benchmark)
     """
-    if observed_sharpe <= 0:
-        return 999999  # infinite data needed for non-positive Sharpe
-
-    z_alpha = float(stats.norm.ppf(1 - significance_level))
-    sr = observed_sharpe / math.sqrt(ann_factor)  # de-annualize
-
-    # MinBTL formula (accounting for non-normality)
-    excess_kurt = kurtosis - 3.0
-    numerator = 1.0 - skewness * sr + (excess_kurt / 4.0) * sr**2
-    denominator = sr**2
-
-    if denominator < 1e-14:
+    sr = observed_sharpe / math.sqrt(ann_factor)
+    sr_star = benchmark_sharpe / math.sqrt(ann_factor)
+    if sr - sr_star < 1e-7:
         return 999999
 
-    min_n = z_alpha**2 * numerator / denominator
+    z_alpha = float(stats.norm.ppf(1 - significance_level))
+    variance_factor = 1.0 - skewness * sr + (kurtosis - 1.0) / 4.0 * sr ** 2
+    min_n = 1.0 + variance_factor * (z_alpha / (sr - sr_star)) ** 2
     return int(math.ceil(min_n))
+
+
+minimum_backtest_length = minimum_track_record_length
 
 
 @dataclass(frozen=True)
@@ -502,11 +470,12 @@ class SPAResult:
     is_significant: bool
     significance_level: float
     best_strategy_idx: int
+    variant: str = "c"
 
     def summary(self) -> str:
         status = "SIGNIFICANT" if self.is_significant else "NOT SIGNIFICANT"
         return (
-            f"Hansen's SPA Test [{status}]\n"
+            f"Hansen's SPA_{self.variant} Test [{status}]\n"
             f"  Test statistic:   {self.test_statistic:.4f}\n"
             f"  p-value:          {self.p_value:.6f}\n"
             f"  Strategies:       {self.n_strategies}\n"
@@ -522,11 +491,22 @@ def hansens_spa_test(
     block_size: int = 10,
     significance_level: float = 0.05,
     seed: int = 42,
+    variant: str = "c",
 ) -> SPAResult:
     """Hansen's Superior Predictive Ability test.
 
     Tests the null hypothesis that no strategy beats the benchmark,
     using stationary bootstrap to preserve serial dependence.
+
+    The statistic is ``max(0, max_k t_k)`` with ``t_k`` the studentized mean
+    excess return. ``variant`` picks how the bootstrap is recentred under the
+    null (Hansen 2005, section 2.3):
+
+    * ``"c"`` (default, consistent SPA_c): strategies whose mean is above
+      ``-sqrt(omega_k / n * 2 log log n)`` are recentred to zero; clearly
+      inferior ones keep their negative mean.
+    * ``"l"`` (SPA_l, liberal lower bound): only positive means are recentred.
+    * ``"u"`` (SPA_u, upper bound = White's Reality Check): all are recentred.
 
     Args:
         strategy_returns: (n_periods, n_strategies) array of period returns.
@@ -536,10 +516,13 @@ def hansens_spa_test(
         block_size: Mean block length for stationary bootstrap.
         significance_level: p-value threshold.
         seed: Random seed.
+        variant: ``"c"``, ``"l"`` or ``"u"``.
 
     Returns:
         SPAResult with test statistics and significance.
     """
+    if variant not in ("c", "l", "u"):
+        raise ValueError(f"variant must be 'c', 'l' or 'u', got {variant!r}")
     strategy_returns = np.asarray(strategy_returns, dtype=np.float64)
     if strategy_returns.ndim == 1:
         strategy_returns = strategy_returns.reshape(-1, 1)
@@ -550,6 +533,7 @@ def hansens_spa_test(
             p_value=1.0, test_statistic=0.0, n_strategies=n_strats,
             n_bootstrap=0, is_significant=False,
             significance_level=significance_level, best_strategy_idx=0,
+            variant=variant,
         )
 
     # Excess returns over benchmark
@@ -578,8 +562,16 @@ def hansens_spa_test(
 
     # Studentized test statistic
     t_stats = d_bar / np.sqrt(omega / n_periods)
-    t_spa = float(np.max(t_stats))
+    t_spa = max(float(np.max(t_stats)), 0.0)
     best_idx = int(np.argmax(t_stats))
+
+    if variant == "l":
+        recentre = np.maximum(d_bar, 0.0)
+    elif variant == "u":
+        recentre = d_bar
+    else:
+        threshold = np.sqrt(omega / n_periods * 2.0 * math.log(math.log(n_periods)))
+        recentre = np.where(d_bar >= -threshold, d_bar, 0.0)
 
     # Stationary bootstrap
     rng = np.random.RandomState(seed)
@@ -598,10 +590,8 @@ def hansens_spa_test(
         boot_excess = excess[indices]
         boot_d_bar = np.mean(boot_excess, axis=0)
 
-        # Re-center under the null (strategies with negative mean set to zero)
-        null_d_bar = boot_d_bar - np.maximum(d_bar, 0.0)
-        boot_t = null_d_bar / np.sqrt(omega / n_periods)
-        boot_max_stats[b] = float(np.max(boot_t))
+        boot_t = (boot_d_bar - recentre) / np.sqrt(omega / n_periods)
+        boot_max_stats[b] = max(float(np.max(boot_t)), 0.0)
 
     # p-value: fraction of bootstrap max stats >= observed
     p_value = float(np.mean(boot_max_stats >= t_spa))
@@ -615,6 +605,7 @@ def hansens_spa_test(
         is_significant=p_value < significance_level,
         significance_level=significance_level,
         best_strategy_idx=best_idx,
+        variant=variant,
     )
 
 
@@ -638,7 +629,7 @@ def validate_strategy(
         ann_factor: Annualization factor (252=daily, 2190=4h, 8760=hourly)
         significance_level: p-value threshold for all tests
         n_wfo_folds: Number of walk-forward folds
-        n_permutations: Number of permutation test shuffles
+        n_permutations: Number of stationary bootstrap resamples
         seed: Random seed for reproducibility
 
     Returns:
@@ -666,15 +657,14 @@ def validate_strategy(
                                      ann_factor=ann_factor,
                                      min_lookback=min_lookback)
 
-    # Permutation
-    perm = permutation_test(valid, n_permutations=n_permutations,
-                             ann_factor=ann_factor,
-                             significance_level=significance_level,
-                             seed=seed)
+    perm = stationary_bootstrap_test(valid, n_permutations=n_permutations,
+                                     ann_factor=ann_factor,
+                                     significance_level=significance_level,
+                                     seed=seed)
 
-    # MinBTL
-    min_btl = minimum_backtest_length(
-        dsr.observed_sharpe, dsr.skewness, dsr.kurtosis,
+    # DSRResult.kurtosis is excess kurtosis; MinTRL takes raw kurtosis.
+    min_btl = minimum_track_record_length(
+        dsr.observed_sharpe, dsr.skewness, dsr.kurtosis + 3.0,
         significance_level, ann_factor,
     )
 
@@ -700,14 +690,29 @@ def validate_strategy(
 
 # ──────────────── Combinatorial Purged Cross-Validation ────────────────
 
+def _overfit_logit(oos_sharpes: np.ndarray, selected: int) -> float:
+    """``λ = ln(ω / (1 - ω))`` with ``ω`` the OOS rank of ``selected`` over ``N + 1``.
+
+    λ ≤ 0 when the selected trial does no better than the OOS median
+    (Bailey et al. 2017, ties take their average rank).
+    """
+    omega = stats.rankdata(oos_sharpes)[selected] / (len(oos_sharpes) + 1)
+    return math.log(omega / (1.0 - omega))
+
+
 @dataclass
 class CPCVResult:
     """Result of Combinatorial Purged Cross-Validation."""
     n_paths: int
-    oos_sharpes: Tuple[float, ...]
+    oos_sharpes: Tuple[float, ...]  # one per backtest path
     mean_oos_sharpe: float
-    prob_overfit: float  # Fraction of paths with OOS Sharpe <= 0
+    # Fraction of splits whose train-selected trial ranks at or below the OOS
+    # median of all trials (NaN for a single trial: there is no selection).
+    prob_overfit: float
     is_overfit: bool
+    n_splits: int = 0
+    selected_trials: Tuple[int, ...] = ()  # trial chosen on each split's training groups
+    logits: Tuple[float, ...] = ()         # per-split λ behind prob_overfit
 
     def __repr__(self) -> str:
         return (f"CPCV(paths={self.n_paths}, OOS_SR={self.mean_oos_sharpe:.3f}, "
@@ -724,14 +729,18 @@ def combinatorial_purged_cv(
 ) -> CPCVResult:
     """Combinatorial Purged Cross-Validation (CPCV).
 
-    Unlike standard WFO which uses sequential splits, CPCV generates ALL
-    possible combinations of train/test group assignments, giving much
-    more robust overfitting estimates.
-
-    From Lopez de Prado (2018) "Advances in Financial ML", Chapter 12.
+    From Lopez de Prado (2018) "Advances in Financial ML", Chapter 12. The
+    rows are cut into ``n_groups`` contiguous groups; each of the
+    C(n_groups, n_test_groups) splits tests on ``n_test_groups`` of them and
+    selects, on the remaining groups (purged by ``embargo_bars`` next to every
+    test group), the trial with the highest Sharpe. Each group is tested in
+    C(n_groups - 1, n_test_groups - 1) splits, so the selected trials' test
+    returns assemble that many complete backtest paths, the j-th path taking
+    every group from the j-th split that tests it.
 
     Args:
-        returns: Full-period return series.
+        returns: T x N matrix of per-period returns of the N candidate
+            configurations (columns), or a 1-D series for a single one.
         n_groups: Number of contiguous groups to partition data into.
         n_test_groups: Number of groups used as test set in each combination.
         embargo_bars: Bars to purge between train and test to prevent leakage.
@@ -740,77 +749,162 @@ def combinatorial_purged_cv(
         min_lookback: Strategy's minimum lookback for auto embargo detection.
 
     Returns:
-        CPCVResult with per-path OOS Sharpes and probability of overfitting.
+        CPCVResult with one OOS Sharpe per path and ``prob_overfit``, the
+        PBO statistic of Bailey et al. (2017) on the purged splits. See
+        :func:`probability_of_backtest_overfitting` for the CSCV estimator.
     """
     from itertools import combinations
 
     if embargo_bars < 0:
         embargo_bars = max(20, min_lookback)
 
-    returns = np.asarray(returns, dtype=np.float64)
-    n = len(returns)
+    matrix = np.asarray(returns, dtype=np.float64)
+    if matrix.ndim == 1:
+        matrix = matrix[:, None]
+    n, n_trials = matrix.shape
     group_size = n // n_groups
-    if group_size < 20:
-        return CPCVResult(n_paths=0, oos_sharpes=(), mean_oos_sharpe=0.0,
-                          prob_overfit=1.0, is_overfit=True)
+    degenerate = CPCVResult(n_paths=0, oos_sharpes=(), mean_oos_sharpe=0.0,
+                            prob_overfit=1.0, is_overfit=True)
+    if group_size < 20 or not 0 < n_test_groups < n_groups:
+        return degenerate
 
-    # Partition into groups
     groups = []
     for i in range(n_groups):
         start = i * group_size
         end = start + group_size if i < n_groups - 1 else n
         groups.append((start, end))
 
-    # Generate all C(n_groups, n_test_groups) combinations
-    test_combos = list(combinations(range(n_groups), n_test_groups))
-    oos_sharpes = []
+    n_paths = math.comb(n_groups - 1, n_test_groups - 1)
+    path_parts: List[List[Optional[np.ndarray]]] = [[None] * n_groups for _ in range(n_paths)]
+    times_tested = [0] * n_groups
+    selected: List[int] = []
+    logits: List[float] = []
 
-    for test_indices in test_combos:
+    for test_indices in combinations(range(n_groups), n_test_groups):
         test_set = set(test_indices)
-        train_indices = [i for i in range(n_groups) if i not in test_set]
-
-        # Build train and test arrays with embargo purging
-        train_parts = []
-        for ti in train_indices:
+        train_rows = []
+        for ti in range(n_groups):
+            if ti in test_set:
+                continue
             start, end = groups[ti]
-            # Purge: if adjacent to a test group, remove embargo_bars
-            adj_to_test = any(abs(ti - tj) <= 1 for tj in test_indices)
-            if adj_to_test and embargo_bars > 0:
-                # Shrink the train segment
+            if embargo_bars > 0:
                 if ti > 0 and (ti - 1) in test_set:
                     start = min(start + embargo_bars, end)
                 if ti < n_groups - 1 and (ti + 1) in test_set:
                     end = max(end - embargo_bars, start)
-            if end > start:
-                train_parts.append(returns[start:end])
+            train_rows.append(np.arange(start, end))
+        train_idx = np.concatenate(train_rows)
+        if len(train_idx) < 2:
+            return degenerate
+        test_idx = np.concatenate([np.arange(*groups[ti]) for ti in test_indices])
 
-        test_parts = [returns[groups[ti][0]:groups[ti][1]] for ti in test_indices]
+        best = int(np.argmax(_column_sharpes(matrix[train_idx], ann_factor)))
+        selected.append(best)
+        if n_trials > 1:
+            logits.append(_overfit_logit(_column_sharpes(matrix[test_idx], ann_factor), best))
+        for ti in test_indices:
+            start, end = groups[ti]
+            path_parts[times_tested[ti]][ti] = matrix[start:end, best]
+            times_tested[ti] += 1
 
-        if not train_parts or not test_parts:
-            continue
-
-        train = np.concatenate(train_parts)
-        test = np.concatenate(test_parts)
-
-        if len(train) < 20 or len(test) < 10:
-            continue
-
-        oos_sr = _sharpe_ratio(test, ann_factor)
-        oos_sharpes.append(oos_sr)
-
-    if not oos_sharpes:
-        return CPCVResult(n_paths=0, oos_sharpes=(), mean_oos_sharpe=0.0,
-                          prob_overfit=1.0, is_overfit=True)
-
-    mean_sr = float(np.mean(oos_sharpes))
-    prob_overfit = float(np.mean(np.array(oos_sharpes) <= 0))
+    path_sharpes = [_sharpe_ratio(np.concatenate(parts), ann_factor) for parts in path_parts]
+    prob_overfit = float(np.mean(np.array(logits) <= 0.0)) if logits else float("nan")
 
     return CPCVResult(
-        n_paths=len(oos_sharpes),
-        oos_sharpes=tuple(oos_sharpes),
-        mean_oos_sharpe=mean_sr,
+        n_paths=n_paths,
+        oos_sharpes=tuple(path_sharpes),
+        mean_oos_sharpe=float(np.mean(path_sharpes)),
         prob_overfit=prob_overfit,
-        is_overfit=prob_overfit > 0.50,
+        is_overfit=bool(prob_overfit > 0.50),
+        n_splits=len(selected),
+        selected_trials=tuple(selected),
+        logits=tuple(logits),
+    )
+
+
+@dataclass(frozen=True)
+class PBOResult:
+    """Probability of Backtest Overfitting estimated by CSCV."""
+    pbo: float
+    logits: Tuple[float, ...]       # λ per combination
+    is_sharpes: Tuple[float, ...]   # in-sample Sharpe of the in-sample winner, per combination
+    oos_sharpes: Tuple[float, ...]  # its out-of-sample Sharpe, per combination
+    prob_oos_loss: float            # fraction of combinations where that OOS Sharpe < 0
+    n_combinations: int
+    n_partitions: int
+    n_trials: int
+
+    def __repr__(self) -> str:
+        return (f"PBO({self.pbo:.1%}, trials={self.n_trials}, "
+                f"combinations={self.n_combinations}, P(OOS loss)={self.prob_oos_loss:.1%})")
+
+
+def probability_of_backtest_overfitting(
+    trial_returns: np.ndarray,
+    n_partitions: int = 16,
+    ann_factor: float = 252.0,
+) -> PBOResult:
+    """Probability of Backtest Overfitting by combinatorially symmetric cross-validation.
+
+    Bailey, Borwein, Lopez de Prado & Zhu (2017), "The Probability of
+    Backtest Overfitting". ``trial_returns`` is a T x N matrix of per-period
+    returns of every configuration that was tried (not only the survivors).
+    Its rows are cut into ``n_partitions`` (even) contiguous blocks; each of
+    the C(S, S/2) ways to pick half of them as in-sample (the rest is
+    out-of-sample) is one combination. In each, the trial with the best
+    in-sample Sharpe is ranked among all trials out-of-sample,
+    ``ω = rank / (N + 1)`` and ``λ = ln(ω / (1 - ω))``. PBO is the fraction of
+    combinations with ``λ ≤ 0``: the in-sample winner does no better than the
+    out-of-sample median. Selection among pure noise gives PBO ≈ 0.5; a
+    genuine edge that persists out-of-sample drives it towards 0.
+    """
+    from itertools import combinations
+
+    matrix = np.asarray(trial_returns, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[1] < 2:
+        raise ValueError("trial_returns must be a T x N matrix with N >= 2 trials")
+    if n_partitions < 2 or n_partitions % 2:
+        raise ValueError("n_partitions must be an even number >= 2")
+    n_obs, n_trials = matrix.shape
+    if n_obs < 2 * n_partitions:
+        raise ValueError(f"need at least {2 * n_partitions} rows for {n_partitions} partitions")
+
+    blocks = np.array_split(np.arange(n_obs), n_partitions)
+    counts = np.array([len(b) for b in blocks], dtype=np.float64)
+    sums = np.stack([matrix[b].sum(axis=0) for b in blocks])
+    centre = matrix.mean(axis=0)
+    sq_dev = np.stack([((matrix[b] - centre) ** 2).sum(axis=0) for b in blocks])
+    dev = sums - counts[:, None] * centre
+
+    def sharpes(mask: np.ndarray) -> np.ndarray:
+        cnt = counts[mask].sum()
+        mean_dev = dev[mask].sum(axis=0) / cnt
+        var = (sq_dev[mask].sum(axis=0) - cnt * mean_dev ** 2) / (cnt - 1)
+        sigma = np.sqrt(np.maximum(var, 0.0))
+        out = np.zeros(n_trials)
+        ok = sigma >= 1e-14
+        out[ok] = (centre[ok] + mean_dev[ok]) / sigma[ok] * np.sqrt(ann_factor)
+        return out
+
+    logits, is_best, oos_best = [], [], []
+    for combo in combinations(range(n_partitions), n_partitions // 2):
+        in_sample = np.zeros(n_partitions, dtype=bool)
+        in_sample[list(combo)] = True
+        sr_is, sr_oos = sharpes(in_sample), sharpes(~in_sample)
+        best = int(np.argmax(sr_is))
+        logits.append(_overfit_logit(sr_oos, best))
+        is_best.append(float(sr_is[best]))
+        oos_best.append(float(sr_oos[best]))
+
+    return PBOResult(
+        pbo=float(np.mean(np.array(logits) <= 0.0)),
+        logits=tuple(logits),
+        is_sharpes=tuple(is_best),
+        oos_sharpes=tuple(oos_best),
+        prob_oos_loss=float(np.mean(np.array(oos_best) < 0.0)),
+        n_combinations=len(logits),
+        n_partitions=n_partitions,
+        n_trials=n_trials,
     )
 
 
@@ -954,7 +1048,7 @@ class CostElasticityResult:
     """Result of cost elasticity analysis."""
     cost_multipliers: Tuple[float, ...]
     sharpe_at_cost: Tuple[float, ...]
-    breakeven_multiplier: float  # Cost multiplier where Sharpe = 0
+    breakeven_multiplier: float  # Cost multiplier where Sharpe = 0 (0 if never positive, inf if costless)
     safety_margin: float  # How much costs can increase before Sharpe=0
 
     def __repr__(self) -> str:
@@ -984,6 +1078,10 @@ def cost_elasticity_analysis(
 
     Returns:
         CostElasticityResult with Sharpe at each cost level and breakeven.
+        The Sharpe ratio is zero exactly when the mean net return is, so the
+        breakeven multiplier is mean(gross) / mean(cost) whether or not it
+        lies inside ``multipliers``: 0 when the strategy loses money before
+        costs, ``inf`` when it has no costs and a positive mean.
     """
     if multipliers is None:
         multipliers = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0]
@@ -1019,17 +1117,15 @@ def cost_elasticity_analysis(
             sr = 0.0
         sharpe_list.append(sr)
 
-    # Find breakeven: linear interpolation where Sharpe crosses zero
-    breakeven = float('inf')
-    for j in range(len(multipliers) - 1):
-        s1, s2 = sharpe_list[j], sharpe_list[j + 1]
-        m1, m2 = multipliers[j], multipliers[j + 1]
-        if s1 > 0 and s2 <= 0:
-            # Linear interpolation
-            breakeven = m1 + (0.0 - s1) / (s2 - s1) * (m2 - m1)
-            break
-    if breakeven == float('inf') and sharpe_list[-1] > 0:
-        breakeven = multipliers[-1] * 2  # Still profitable at max tested cost
+    ok = np.isfinite(gross_returns) & np.isfinite(cost_frac)
+    mean_gross = float(np.mean(gross_returns[ok])) if ok.any() else 0.0
+    mean_cost = float(np.mean(cost_frac[ok])) if ok.any() else 0.0
+    if mean_gross <= 0:
+        breakeven = 0.0
+    elif mean_cost <= 0:
+        breakeven = float('inf')
+    else:
+        breakeven = mean_gross / mean_cost
 
     safety = max(0.0, breakeven - 1.0)  # How much above 1x costs before breakeven
 
@@ -1069,12 +1165,16 @@ def rolling_beta(strategy_returns: np.ndarray, market_returns: np.ndarray, windo
 
 
 def stationarity_test(returns: np.ndarray) -> Dict[str, Any]:
-    """Augmented Dickey-Fuller test for stationarity."""
+    """Dickey-Fuller test (with constant, no lagged differences) for stationarity."""
     n = len(returns)
     if n < 30:
         return {"stationary": True, "adf_stat": 0.0, "p_value": 1.0, "n_obs": n}
-    # Simplified ADF: regress diff(y) on y_lag + constant
-    y = returns[:n]
+    # Simplified ADF: regress diff(y) on y_lag + constant. The t-statistic is
+    # scale-free; standardising keeps tiny-valued series well conditioned.
+    y = np.asarray(returns[:n], dtype=np.float64)
+    scale = float(np.std(y))
+    if np.isfinite(scale) and scale > 0:
+        y = (y - y.mean()) / scale
     dy = np.diff(y)
     y_lag = y[:-1]
     # OLS: dy = a + b*y_lag + e

@@ -37,16 +37,30 @@ import os
 import time
 from pathlib import Path
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 import threading
 
 import numpy as np
 
 from ..core import vector_search_batch_topk, vector_search_topk
-from ..types import Chunk
+from ..types import Chunk, to_utc_naive
 
 logger = logging.getLogger(__name__)
+
+
+def _json_default(obj: Any) -> str:
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    return str(obj)
+
+
+def _restore_metadata(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """JSON 只能存字符串：加载时把 created_at 还原为 datetime，供 as-of 过滤比较。"""
+    created_at = to_utc_naive(meta.get("created_at"))
+    if created_at is not None:
+        meta["created_at"] = created_at
+    return meta
 
 
 class VectorStore(ABC):
@@ -257,7 +271,7 @@ class InMemoryVectorStore(VectorStore):
                 "timestamps": self._timestamps[:],
             }
             with open(chunk_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, default=str)
+                json.dump(payload, f, ensure_ascii=False, default=_json_default)
 
     def load(self, directory: str) -> None:
         """从磁盘加载之前保存的向量和元数据。"""
@@ -279,7 +293,7 @@ class InMemoryVectorStore(VectorStore):
                     doc_id=d["doc_id"],
                     index=d["index"],
                     embedding=d.get("embedding"),
-                    metadata=d.get("metadata", {}),
+                    metadata=_restore_metadata(d.get("metadata", {})),
                 )
                 for d in payload["chunks"]
             ]

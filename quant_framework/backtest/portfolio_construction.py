@@ -45,7 +45,7 @@ from .covariance import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["PortfolioConstructor", "RebalanceCalendar"]
+__all__ = ["PortfolioConstructor", "RebalanceCalendar", "equal_risk_contribution_weights"]
 
 
 # ---------------------------------------------------------------------------
@@ -131,61 +131,86 @@ class RebalanceCalendar:
 # ---------------------------------------------------------------------------
 
 
+def _cap_weights(w: np.ndarray, min_weight: float, max_weight: float) -> np.ndarray:
+    """Scale ``w`` to sum to 1 with every weight inside ``[min_weight, max_weight]``.
+
+    Weights pushed to a bound are fixed there and the remaining budget is
+    shared by the others in proportion to their weights, repeatedly, so the
+    bounds hold after normalisation (clipping and then renormalising does
+    not). If the bounds cannot sum to 1, equal weights are returned.
+    """
+    w = np.maximum(np.asarray(w, dtype=np.float64), 0.0)
+    n = len(w)
+    if n == 0:
+        return w
+    if n * max_weight < 1.0 - 1e-12 or n * min_weight > 1.0 + 1e-12 or w.sum() <= 0:
+        return np.full(n, 1.0 / n)
+    w = w / w.sum()
+    fixed = np.zeros(n, dtype=bool)
+    for _ in range(n):
+        free = ~fixed
+        budget = 1.0 - w[fixed].sum()
+        free_sum = w[free].sum()
+        w[free] = w[free] * budget / free_sum if free_sum > 0 else budget / free.sum()
+        over = free & (w > max_weight)
+        under = free & (w < min_weight)
+        if not over.any() and not under.any():
+            break
+        w[over] = max_weight
+        w[under] = min_weight
+        fixed |= over | under
+    return w
+
+
+def equal_risk_contribution_weights(
+    cov: np.ndarray,
+    tol: float = 1e-12,
+    max_iter: int = 10_000,
+) -> np.ndarray:
+    """Long-only Equal Risk Contribution (risk parity) weights.
+
+    Maillard, Roncalli & Teiletche (2010): ``w_i * (cov @ w)_i`` is the same
+    for every asset. Solved by cyclical coordinate descent on the convex
+    problem ``min 0.5 y'cov y - sum(log y_i) / N`` (Griveau-Billion, Richard
+    & Roncalli 2013), whose solution normalised to sum 1 is the ERC
+    portfolio; it converges for any positive-definite ``cov``.
+
+    Returns weights summing to 1 (no weight bounds).
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    n = cov.shape[0]
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    if n == 1:
+        return np.array([1.0], dtype=np.float64)
+    diag = np.maximum(np.diag(cov), 1e-20)
+    budget = 1.0 / n
+    y = 1.0 / np.sqrt(diag)
+    y /= np.sqrt(y @ cov @ y)
+    for _ in range(max_iter):
+        y_prev = y.copy()
+        for i in range(n):
+            b = cov[i] @ y - diag[i] * y[i]
+            y[i] = (-b + np.sqrt(b * b + 4.0 * diag[i] * budget)) / (2.0 * diag[i])
+        if np.max(np.abs(y - y_prev)) <= tol * np.max(np.abs(y)):
+            break
+    return y / y.sum()
+
+
 def _risk_parity_weights(
     cov: np.ndarray,
     max_weight: float = 0.40,
     min_weight: float = 0.0,
-    max_iter: int = 500,
-    tol: float = 1e-8,
 ) -> np.ndarray:
     """Equal Risk Contribution portfolio (Maillard, Roncalli & Teiletche 2010).
 
     Each asset contributes equally to total portfolio variance:
         w_i * (Sigma @ w)_i = portfolio_var / N  for all i
 
-    Solved via iterative proportional fitting (Newton-like update).
+    See :func:`equal_risk_contribution_weights`; the weight bounds are then
+    applied with :func:`_cap_weights`, so a binding bound departs from ERC.
     """
-    N = cov.shape[0]
-    if N == 0:
-        return np.array([], dtype=np.float64)
-    if N == 1:
-        return np.array([1.0], dtype=np.float64)
-
-    # Initialize with inverse-vol
-    vol = np.sqrt(np.maximum(np.diag(cov), 1e-20))
-    w = 1.0 / vol
-    w /= w.sum()
-
-    for _ in range(max_iter):
-        sigma_w = cov @ w
-        risk_contrib = w * sigma_w
-        total_risk = risk_contrib.sum()
-
-        if total_risk < 1e-20:
-            w = np.ones(N) / N
-            break
-
-        target = total_risk / N
-        # Newton update: w_new = w * sqrt(target / rc_i)
-        rc_safe = np.maximum(risk_contrib, 1e-20)
-        w_new = w * np.sqrt(target / rc_safe)
-        w_new = np.maximum(w_new, 1e-12)
-        w_new /= w_new.sum()
-
-        if np.max(np.abs(w_new - w)) < tol:
-            w = w_new
-            break
-        w = w_new
-
-    # Apply weight constraints
-    w = np.clip(w, min_weight, max_weight)
-    w_sum = w.sum()
-    if w_sum > 0:
-        w /= w_sum
-    else:
-        w = np.ones(N) / N
-
-    return w
+    return _cap_weights(equal_risk_contribution_weights(cov), min_weight, max_weight)
 
 
 def _mvo_weights(
@@ -247,11 +272,7 @@ def _mvo_weights(
     )
 
     w = result.x if result.success else w0
-    w = np.clip(w, min_weight, max_weight)
-    w_sum = w.sum()
-    if w_sum > 0:
-        w /= w_sum
-    return w
+    return _cap_weights(w, min_weight, max_weight)
 
 
 def _min_cvar_weights(
@@ -294,11 +315,7 @@ def _min_cvar_weights(
     )
 
     w = result.x if result.success else w0
-    w = np.clip(w, min_weight, max_weight)
-    s = w.sum()
-    if s > 0:
-        w /= s
-    return w
+    return _cap_weights(w, min_weight, max_weight)
 
 
 def _inverse_vol_weights(
@@ -311,14 +328,7 @@ def _inverse_vol_weights(
     if N == 0:
         return np.array([], dtype=np.float64)
     vol = np.sqrt(np.maximum(np.diag(cov), 1e-20))
-    w = 1.0 / vol
-    w = np.clip(w, min_weight, np.inf)
-    w /= w.sum()
-    w = np.clip(w, min_weight, max_weight)
-    w_sum = w.sum()
-    if w_sum > 0:
-        w /= w_sum
-    return w
+    return _cap_weights(1.0 / vol, min_weight, max_weight)
 
 
 # ---------------------------------------------------------------------------

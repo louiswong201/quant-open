@@ -34,7 +34,7 @@ class _IncrementalState:
     """Per-(symbol, interval) running indicator state."""
 
     __slots__ = (
-        "bar_count", "last_close",
+        "bar_count", "last_close", "last_event_time",
         "ma10_sum", "ma10_buf", "ma10_idx",
         "ma20_sum", "ma20_buf", "ma20_idx",
         "rsi_avg_gain", "rsi_avg_loss",
@@ -45,6 +45,7 @@ class _IncrementalState:
     def __init__(self) -> None:
         self.bar_count: int = 0
         self.last_close: float = 0.0
+        self.last_event_time: Optional[datetime] = None
 
         self.ma10_sum: float = 0.0
         self.ma10_buf: np.ndarray = np.zeros(10, dtype=np.float64)
@@ -146,6 +147,12 @@ class OnlineFeatureEngine:
         *,
         event_time: Optional[datetime] = None,
     ) -> FeatureSnapshot:
+        """Fold the newest bar of ``arrays`` into the running state.
+
+        Pass the bar timestamp as ``event_time``: a bar at or before the last
+        processed one (re-sent after a reconnect, or out of order) is already
+        part of the state, so the latest snapshot is returned unchanged.
+        """
         close = np.asarray(arrays.get("close", np.empty(0)), dtype=np.float64)
         open_ = np.asarray(arrays.get("open", np.empty(0)), dtype=np.float64)
         high = np.asarray(arrays.get("high", np.empty(0)), dtype=np.float64)
@@ -161,12 +168,17 @@ class OnlineFeatureEngine:
             self._states[key] = st
             if n > 0:
                 self._bootstrap(st, close, high, low)
+                st.last_event_time = event_time
             return self._emit_snapshot_from_arrays(
                 symbol, interval, close, open_, high, low, volume, st, event_time
             )
 
         if n == 0:
             return self._empty_snapshot(symbol, interval, event_time)
+
+        if event_time is not None and st.last_event_time is not None and event_time <= st.last_event_time:
+            return self._latest[key]
+        st.last_event_time = event_time
 
         c = float(close[-1])
         prev_c = st.last_close

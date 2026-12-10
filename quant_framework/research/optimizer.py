@@ -95,32 +95,32 @@ GATE_WEIGHTS = {
 }
 
 def _score_statistical(sharpe: float, dsr_p: float) -> float:
-    """Score from Sharpe ratio and Deflated Sharpe p-value."""
+    """Score from Sharpe ratio and the Deflated Sharpe probability (higher is better)."""
     sharpe_score = min(sharpe / 3.0, 1.0) if sharpe > 0 else 0.0
-    dsr_score = 1.0 - min(dsr_p, 1.0)
+    dsr_score = min(max(dsr_p, 0.0), 1.0)
     return 0.6 * sharpe_score + 0.4 * dsr_score
 
 
 def _score_walkforward(wf_score: float, oos_ret: float) -> float:
-    """Score from walk-forward validation."""
-    wf_norm = min(max(wf_score / 100, 0), 1.0)
-    oos_score = min(max(oos_ret / 0.5, 0), 1.0)
+    """Score from walk-forward validation (``wf_score`` is Sharpe-scaled, ``oos_ret`` in %)."""
+    wf_norm = min(max(wf_score / 3.0, 0), 1.0)
+    oos_score = min(max(oos_ret / 50.0, 0), 1.0)
     return 0.7 * wf_norm + 0.3 * oos_score
 
 
 def _score_montecarlo(mc_pct_positive: float) -> float:
-    """Score from Monte Carlo survival rate."""
-    return min(mc_pct_positive / 100, 1.0)
+    """Score from Monte Carlo survival rate (a fraction in [0, 1])."""
+    return min(max(mc_pct_positive, 0.0), 1.0)
 
 
 def _score_deflated(dsr_p: float) -> float:
-    """Additional deflated Sharpe penalty (separate from statistical)."""
-    return max(0, 1.0 - 2 * dsr_p)
+    """Additional deflated Sharpe credit: 0 at a coin flip, 1 at certainty."""
+    return max(0.0, 2.0 * dsr_p - 1.0)
 
 
-def _score_tail_risk(max_dd: float, cvar_95: float = 0.0) -> float:
-    """Score from tail risk measures (lower DD → higher score)."""
-    dd_score = max(0, 1.0 - abs(max_dd) / 0.5)
+def _score_tail_risk(max_dd: float, cvar_95: Optional[float] = None) -> float:
+    """Score from tail risk (``max_dd`` in %, ``cvar_95`` a per-bar return fraction)."""
+    dd_score = max(0, 1.0 - abs(max_dd) / 50.0)
     cvar_score = max(0, 1.0 - abs(cvar_95) / 0.1) if cvar_95 is not None else 0.5
     return 0.6 * dd_score + 0.4 * cvar_score
 
@@ -146,8 +146,9 @@ def param_neighborhood_stability(
         try:
             ret, dd, nt, eq, _, _ = eval_kernel_detailed(
                 strategy, tuple(p), c, o, h, l_arr,
-                co["sb"], co["ss"], co["cm"], co["lev"], co["dc"],
-                co["sl"], co["pfrac"], co["sl_slip"],
+                sb=co["sb"], ss=co["ss"], cm=co["cm"], lev=co["lev"], dc=co["dc"],
+                dc_short=co["dc_short"], sl=co["sl"], pfrac=co["pfrac"],
+                sl_slip=co["sl_slip"],
             )
             if eq is not None and len(eq) > 1:
                 rets = np.diff(eq) / np.maximum(eq[:-1], 1e-12)
@@ -188,20 +189,21 @@ def composite_gate_score(
     """Compute weighted 6-dimension gate score [0, 1].
 
     ``metrics`` should contain keys from robust_scan output:
-    sharpe, dsr_p, wf_score, oos_ret, mc_pct_positive, oos_dd.
+    sharpe, dsr_p (DSR probability, higher is better), wf_score,
+    oos_ret (%), mc_pct_positive (fraction), oos_dd (%).
     """
     scores = {
         "statistical": _score_statistical(
-            metrics.get("sharpe", 0), metrics.get("dsr_p", 1),
+            metrics.get("sharpe", 0), metrics.get("dsr_p", 0),
         ),
         "walkforward": _score_walkforward(
             metrics.get("wf_score", 0), metrics.get("oos_ret", 0),
         ),
         "neighborhood": neighborhood_score if neighborhood_score is not None else 0.5,
         "montecarlo": _score_montecarlo(metrics.get("mc_pct_positive", 0)),
-        "deflated": _score_deflated(metrics.get("dsr_p", 1)),
+        "deflated": _score_deflated(metrics.get("dsr_p", 0)),
         "tail_risk": _score_tail_risk(
-            metrics.get("oos_dd", 0), metrics.get("cvar_95", 0),
+            metrics.get("oos_dd", 0), metrics.get("cvar_95"),
         ),
     }
 

@@ -1,8 +1,10 @@
 """Adapter that wraps strategy signal logic for live trading.
 
-Delegates signal computation to the Numba backtest kernels — the kernel
-is the single source of truth for all 18 strategies.  This eliminates
-signal-logic duplication between backtest and live paths.
+Delegates signal computation to the Rust backtest kernels — the kernel
+is the single source of truth for all 18 strategies.  The adapter acts on
+the kernel's *target* position, decided at the latest bar's close and held
+by the backtest from the next open, so live orders are placed on the same
+bar the backtest trades.
 
 MultiTFAdapter adds multi-timeframe signal fusion on top, combining
 positions from multiple KernelAdapter instances (one per interval) via
@@ -12,7 +14,7 @@ TrendFilter, Consensus, or Primary fusion modes.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -20,99 +22,141 @@ import pandas as pd
 from ..backtest.config import BacktestConfig
 from ..backtest.kernels import (
     KERNEL_NAMES,
-    DEFAULT_PARAM_GRIDS,
     config_to_kernel_costs,
-    eval_kernel_position,
+    eval_kernel_target,
+    resolve_kernel_params,
 )
-
-# Try to import unified signal generation from Rust
-try:
-    import sys as _sys
-    _sys.path.insert(0, __import__('os').path.join(
-        __import__('os').path.dirname(__file__), '..'))
-    from quant_core import generate_signals as _rust_generate_signals
-    _HAS_UNIFIED_SIGNALS = True
-except ImportError:
-    _HAS_UNIFIED_SIGNALS = False
 
 logger = logging.getLogger(__name__)
 
 _INTERVAL_RANK = {"1m": 0, "5m": 1, "15m": 2, "1h": 3, "4h": 4, "1d": 5, "1w": 6}
 
-_PARAM_DEFAULTS: Dict[str, tuple] = {
-    name: DEFAULT_PARAM_GRIDS[name][0] for name in KERNEL_NAMES
-}
+_COST_KEYS = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
+
+DEFAULT_HISTORY_BARS = 2000
+_MIN_BARS = 30
+
+
+def _bar_keys(window: Any, n: int) -> Optional[np.ndarray]:
+    """Bar timestamps of ``window`` as int64, from a ``date`` column/key or a
+    DatetimeIndex; None when there are none or they are unusable."""
+    if isinstance(window, pd.DataFrame):
+        if "date" in window.columns:
+            raw = window["date"]
+        elif isinstance(window.index, pd.DatetimeIndex):
+            raw = window.index
+        else:
+            return None
+    elif isinstance(window, dict) and "date" in window:
+        raw = window["date"]
+    else:
+        return None
+    try:
+        stamps = pd.DatetimeIndex(raw)
+    except (TypeError, ValueError):
+        return None
+    if len(stamps) != n or stamps.hasnans:
+        return None
+    return stamps.asi8
+
+
+class _BarHistory:
+    """OHLC history that outlives the feed's rolling window.
+
+    Windows are merged by bar timestamp: bars already held are overwritten
+    with the window's values and newer bars are appended, keeping the last
+    ``max_bars`` (all when None).  A window that does not line up with the
+    history (gap, restart, timestamps not increasing) replaces it; a window
+    without timestamps is used as given.
+    """
+
+    def __init__(self, max_bars: Optional[int]):
+        self._max_bars = max_bars
+        self._keys: Optional[np.ndarray] = None
+        self._bars: Optional[np.ndarray] = None
+
+    def update(self, keys: Optional[np.ndarray], bars: np.ndarray) -> Tuple[np.ndarray, ...]:
+        """Merge a (4, n) close/open/high/low window; return the history's rows."""
+        if keys is None or len(keys) == 0 or np.any(np.diff(keys) <= 0):
+            self._keys = self._bars = None
+            return tuple(bars)
+        if self._keys is not None and keys[0] > self._keys[0]:
+            j = int(np.searchsorted(self._keys, keys[0]))
+            m = len(self._keys) - j
+            if 0 < m <= len(keys) and np.array_equal(self._keys[j:], keys[:m]):
+                keys = np.concatenate((self._keys[:j], keys))
+                bars = np.concatenate((self._bars[:, :j], bars), axis=1)
+        if self._max_bars is not None and len(keys) > self._max_bars:
+            keys, bars = keys[-self._max_bars:], bars[:, -self._max_bars:]
+        self._keys, self._bars = keys, bars
+        return tuple(bars)
+
+
+def _window_bars(
+    window_df: Optional[pd.DataFrame], arrays: Optional[Dict[str, np.ndarray]],
+) -> Optional[np.ndarray]:
+    """(4, n) float64 close/open/high/low rows from ``arrays`` or ``window_df``."""
+    cols = ("close", "open", "high", "low")
+    if arrays is not None:
+        if any(arrays.get(k) is None for k in cols):
+            return None
+        return np.vstack([np.asarray(arrays[k], dtype=np.float64) for k in cols])
+    if window_df is None or any(k not in window_df.columns for k in cols):
+        return None
+    return np.ascontiguousarray(window_df[list(cols)].to_numpy(dtype=np.float64).T)
 
 
 class KernelAdapter:
-    """Generates buy/sell signals by running the actual Numba kernel on
-    the rolling OHLCV window.
+    """Generates buy/sell signals from the strategy's Rust kernel.
 
-    The kernel determines the current position (+1 long, -1 short, 0 flat)
-    using exactly the same logic as the backtester.  When the position
-    changes relative to the previous bar, a buy/sell signal is emitted.
+    Each bar, the kernel runs over the bar history and its target position
+    (+1 long, -1 short, 0 flat) — what the backtest holds from the next open —
+    is compared with the previous one; a change emits a buy/sell signal.
+
+    ``params`` is a tuple in kernel order or a dict keyed by kernel parameter
+    names (``KERNEL_PARAM_NAMES``, or the aliases in ``KERNEL_PARAM_ALIASES``)
+    that overrides the defaults; unknown keys and wrong tuple lengths raise
+    ValueError.
+
+    Path dependence: kernels are state machines (positions, stops, holding
+    periods, adaptive indicators), so the target depends on where the history
+    starts.  The adapter keeps up to ``history_bars`` bars (None: unbounded),
+    extending them from each window by its ``date`` column or DatetimeIndex,
+    so it is not limited to the feed's 200–500 bar window.  Longer histories
+    agree with a full-history backtest on more bars, at a per-bar cost linear
+    in their length; an unbounded history that starts where the backtest
+    starts matches it exactly.  Passing a long history to ``generate_signal``
+    once at startup seeds it.
     """
 
     def __init__(
         self,
         strategy_name: str,
-        params: Optional[Dict[str, Any]] = None,
+        params: Optional[Any] = None,
         config: Optional[BacktestConfig] = None,
+        *,
+        history_bars: Optional[int] = DEFAULT_HISTORY_BARS,
     ):
         if strategy_name not in KERNEL_NAMES:
             raise ValueError(f"Unknown strategy '{strategy_name}'. Available: {KERNEL_NAMES}")
+        if history_bars is not None and history_bars < _MIN_BARS:
+            raise ValueError(f"history_bars must be None or at least {_MIN_BARS}, got {history_bars}")
         self._name = strategy_name
-        self._params_dict = params or {}
-        self._kernel_params = self._resolve_kernel_params(strategy_name, params)
+        self._kernel_params = resolve_kernel_params(strategy_name, params)
         self._config = config or BacktestConfig.crypto()
-        self._costs = config_to_kernel_costs(self._config)
+        costs = config_to_kernel_costs(self._config)
+        self._costs = {k: costs[k] for k in _COST_KEYS}
+        self._history = _BarHistory(history_bars)
         self._prev_position: int = 0
 
     @property
     def name(self) -> str:
         return self._name
 
-    _DICT_KEY_ORDER: Dict[str, tuple] = {
-        "MA": ("ma_short", "ma_long"),
-        "RSI": ("rsi_period", "os", "ob"),
-        "MACD": ("fast", "slow", "signal"),
-        "Drift": ("lookback", "drift_threshold", "hold_period"),
-        "RAMOM": ("mom_period", "vol_period", "entry_z", "exit_z"),
-        "Turtle": ("entry_period", "exit_period", "atr_period", "atr_mult"),
-        "Bollinger": ("bb_period", "bb_std"),
-        "Keltner": ("ema_period", "atr_period", "atr_mult"),
-        "MultiFactor": ("rsi_period", "mom_period", "vol_period", "long_thresh", "short_thresh"),
-        "VolRegime": ("atr_period", "vol_threshold", "ma_short", "ma_long", "rsi_os", "rsi_ob"),
-        "MESA": ("fast_limit", "slow_limit"),
-        "KAMA": ("period", "fast_sc", "slow_sc"),
-        "Donchian": ("entry_period", "exit_period"),
-        "ZScore": ("lookback", "entry_z", "exit_z", "stop_z"),
-        "MomBreak": ("high_period", "proximity_pct", "atr_period", "atr_trail"),
-        "RegimeEMA": ("vol_period", "ema_fast", "ema_slow", "vol_threshold"),
-        "DualMom": ("abs_period", "rel_period", "entry_z", "exit_z"),
-        "Consensus": ("ma_short", "ma_long", "rsi_period", "rsi_os", "rsi_ob",
-                       "bb_period", "bb_std", "min_votes"),
-    }
-
-    @staticmethod
-    def _resolve_kernel_params(name: str, params: Optional[Dict[str, Any]]) -> tuple:
-        """Convert user-friendly param dict/list/tuple to kernel tuple, or use defaults.
-
-        Supports all 18 strategies via explicit key-to-position mapping.
-        """
-        if params is None:
-            return _PARAM_DEFAULTS[name]
-        if isinstance(params, tuple):
-            return params
-        if isinstance(params, list):
-            return tuple(params)
-
-        base = list(_PARAM_DEFAULTS[name])
-        keys = KernelAdapter._DICT_KEY_ORDER.get(name, ())
-        for idx, key in enumerate(keys):
-            if key in params and idx < len(base):
-                base[idx] = type(base[idx])(params[key])
-        return tuple(base)
+    @property
+    def params(self) -> tuple:
+        """Kernel parameter tuple, in ``KERNEL_PARAM_NAMES`` order."""
+        return self._kernel_params
 
     def generate_signal(
         self,
@@ -121,43 +165,27 @@ class KernelAdapter:
         *,
         arrays: Optional[Dict[str, np.ndarray]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Run the Numba kernel on the full window and emit a signal on
-        position change.
+        """Run the kernel on the bar history and emit a signal when the
+        target position changes.
 
         ``arrays`` is an optional pre-built dict of contiguous float64 arrays
-        (keys: open, high, low, close) from ``_RollingWindow.to_arrays()``.
-        When provided, no ``np.ascontiguousarray`` copies are made — the
-        arrays are used directly.
+        (keys: open, high, low, close) from ``_RollingWindow.to_arrays()``,
+        used instead of converting ``window_df``; bar timestamps still come
+        from ``window_df``.
 
         Returns a signal dict with action='buy'|'sell' or None.
         """
-        if arrays is not None:
-            c = arrays.get("close")
-            if c is None or len(c) < 30:
-                return None
-            o = arrays["open"]
-            h = arrays["high"]
-            l = arrays["low"]
-        else:
-            if len(window_df) < 30:
-                return None
-            for col in ("open", "high", "low", "close"):
-                if col not in window_df.columns:
-                    return None
-            vals = window_df[["close", "open", "high", "low"]].values
-            if vals.dtype != np.float64 or not vals.flags.c_contiguous:
-                vals = np.ascontiguousarray(vals, dtype=np.float64)
-            c, o, h, l = vals[:, 0], vals[:, 1], vals[:, 2], vals[:, 3]
+        bars = _window_bars(window_df, arrays)
+        if bars is None:
+            return None
+        c, o, h, l = self._history.update(_bar_keys(window_df, bars.shape[1]), bars)
+        if len(c) < _MIN_BARS:
+            return None
 
         try:
-            co = self._costs
-            cur_pos = eval_kernel_position(
-                self._name, self._kernel_params, c, o, h, l,
-                co["sb"], co["ss"], co["cm"], co["lev"], co["dc"],
-                co.get("dc_short", 0.0), co["sl"], co["pfrac"], co["sl_slip"],
-            )
+            cur_pos = eval_kernel_target(self._name, self._kernel_params, c, o, h, l, **self._costs)
         except Exception as e:
-            logger.debug("Kernel eval failed for %s/%s: %s", self._name, symbol, e)
+            logger.warning("Kernel eval failed for %s/%s: %s", self._name, symbol, e)
             return None
 
         action: Optional[str] = None
@@ -186,7 +214,7 @@ class KernelAdapter:
         }
 
     def get_position(self) -> int:
-        """Current kernel position: +1 long, -1 short, 0 flat."""
+        """Current target position: +1 long, -1 short, 0 flat."""
         return self._prev_position
 
     def set_position(self, position: int) -> None:

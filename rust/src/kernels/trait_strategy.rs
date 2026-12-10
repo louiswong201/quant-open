@@ -1,14 +1,16 @@
-//! Strategy trait — single source of truth for signal generation.
+//! Strategy trait and global registry.
 //!
-//! Every strategy implements `generate_signals()` which returns a target
-//! position array (i8: +1=long, -1=short, 0=flat).  The unified execution
-//! engine (`execute_signals`) handles all cost model logic.
+//! Built-in strategies are registered as `KernelStrategy` wrappers around the
+//! coupled kernels, so every path (scan, signals, live) runs the same
+//! implementation.  Other strategies only need `generate_signals()`; the
+//! unified execution engine (`execute_signals`) handles the cost model.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// The core strategy trait.  All strategies — Rust-native and Python-bridged —
-/// implement this.  `Send + Sync` is required for Rayon parallel scanning.
+use super::helpers::{execute_signals, CostParams, NoRecord};
+
+/// The core strategy trait.  `Send + Sync` is required for Rayon parallel scanning.
 pub trait Strategy: Send + Sync {
     /// Human-readable name (e.g., "RSI", "MACD", "GBM_ML").
     fn name(&self) -> &str;
@@ -26,10 +28,39 @@ pub trait Strategy: Send + Sync {
         l: &[f64],
         params: &[f64],
     ) -> Vec<i8>;
+
+    /// Target positions when executed under `cp`. Strategies whose decisions
+    /// depend on execution (stops, entry prices, liquidation) override this;
+    /// the default ignores costs.
+    fn generate_targets(
+        &self,
+        c: &[f64],
+        o: &[f64],
+        h: &[f64],
+        l: &[f64],
+        params: &[f64],
+        _cp: &CostParams,
+    ) -> Vec<i8> {
+        self.generate_signals(c, o, h, l, params)
+    }
+
+    /// (return_pct, max_dd_pct, trade_count) of trading the targets under `cp`.
+    fn evaluate(
+        &self,
+        c: &[f64],
+        o: &[f64],
+        h: &[f64],
+        l: &[f64],
+        params: &[f64],
+        cp: &CostParams,
+    ) -> (f64, f64, i64) {
+        let targets = self.generate_targets(c, o, h, l, params, cp);
+        execute_signals(&targets, c, o, h, l, cp, &mut NoRecord)
+    }
 }
 
-/// Thread-safe global strategy registry.
 lazy_static::lazy_static! {
+    /// Thread-safe global strategy registry.
     static ref REGISTRY: RwLock<HashMap<String, Box<dyn Strategy>>> = RwLock::new(HashMap::new());
 }
 
@@ -57,23 +88,7 @@ pub fn list_names() -> Vec<String> {
 
 /// Register all 18 built-in Rust strategies.
 pub fn register_builtins() {
-    use super::rust_strategies::*;
-    register(Box::new(MaStrategy));
-    register(Box::new(RsiStrategy));
-    register(Box::new(MacdStrategy));
-    register(Box::new(DriftStrategy));
-    register(Box::new(RamomStrategy));
-    register(Box::new(TurtleStrategy));
-    register(Box::new(BollingerStrategy));
-    register(Box::new(KeltnerStrategy));
-    register(Box::new(MultifactorStrategy));
-    register(Box::new(VolregimeStrategy));
-    register(Box::new(MesaStrategy));
-    register(Box::new(KamaStrategy));
-    register(Box::new(DonchianStrategy));
-    register(Box::new(ZscoreStrategy));
-    register(Box::new(MombreakStrategy));
-    register(Box::new(RegimeEmaStrategy));
-    register(Box::new(DualmomStrategy));
-    register(Box::new(ConsensusStrategy));
+    for &(name, _) in super::dispatch::KERNELS.iter() {
+        register(Box::new(super::rust_strategies::KernelStrategy(name)));
+    }
 }

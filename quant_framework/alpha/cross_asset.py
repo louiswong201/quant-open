@@ -93,9 +93,10 @@ def _lead_lag_ratio_numba(
     returns_b: np.ndarray,
     window: int,
 ) -> np.ndarray:
-    """Lead-lag ratio: corr(A[t], B[t+1]) / corr(A[t+1], B[t]).
+    """Lead-lag ratio: |corr(A[t], B[t+1])| / |corr(A[t+1], B[t])|.
 
     Values > 1 indicate A leads B; values < 1 indicate B leads A.
+    NaN when the denominator is ~0, matching ``quant_core.rust_lead_lag_ratio``.
     """
     n = len(returns_a)
     out = np.full(n, np.nan, dtype=np.float64)
@@ -117,8 +118,8 @@ def _lead_lag_ratio_numba(
                 s_aa += returns_a[j] * returns_a[j]
                 s_bb += returns_b[j] * returns_b[j]
                 count += 1
-        if count > 0:
-            out[i] = s_ab_lead / s_ba_lead if abs(s_ba_lead) > 1e-20 else 1.0
+        if count > 0 and abs(s_ba_lead) > 1e-20:
+            out[i] = abs(s_ab_lead / s_ba_lead)
     return out
 
 

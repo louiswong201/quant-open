@@ -6,8 +6,7 @@ Runs the same fusion modes available in live trading (TrendFilter,
 Consensus, Primary) and compares them against single-TF baselines.
 
 Prerequisites:
-    python examples/download_multi_tf_data.py   # 1h / 4h data
-    data/BTC.csv                                # daily data
+    python examples/download_multi_tf_data.py   # writes data/{1h,4h,1d}/BTC_<tf>.csv
 
 Usage:
     python examples/multi_tf_backtest_example.py
@@ -37,11 +36,8 @@ DATA_DIR = PROJECT_ROOT / "data"
 
 
 def load_tf_data(symbol: str, interval: str) -> pd.DataFrame:
-    """Load OHLCV CSV for a given symbol and interval."""
-    if interval == "1d":
-        path = DATA_DIR / f"{symbol}.csv"
-    else:
-        path = DATA_DIR / interval / f"{symbol}_{interval}.csv"
+    """Load OHLCV CSV for a given symbol and interval (downloader layout)."""
+    path = DATA_DIR / interval / f"{symbol}_{interval}.csv"
 
     if not path.exists():
         raise FileNotFoundError(f"Data file not found: {path}")

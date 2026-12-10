@@ -8,27 +8,26 @@ This guide walks you through installing the framework, downloading sample data, 
 |-------------|---------|---------|
 | Python | 3.9+ | Runtime |
 | Rust toolchain | stable (via rustup) | Building the native kernel |
-| maturin | 1.0+ | Python/Rust build tool |
+| maturin | 1.0+ | Python/Rust build tool (in `requirements-dev.txt`) |
 | pip | recent | Package management |
 
-Install Rust and maturin if you don't have them:
+Install Rust if you don't have it:
 
 ```bash
-# Install Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# Install maturin
-pip install maturin
 ```
 
 ## Step 1: Install Python Dependencies
 
+Run every command in this guide from the repository root.
+
 ```bash
 cd quant-open
-pip install -r requirements.txt
+python -m venv .venv && source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
 ```
 
-Core dependencies: `pandas`, `numpy`, `scipy`, `scikit-learn`, `pyarrow`, `yfinance`, `websockets`, `aiohttp`, `dash`, `plotly`.
+`requirements-dev.txt` installs `requirements.txt` plus `pytest`, `pytest-cov` and `maturin`. Runtime dependencies: `pandas`, `numpy`, `scipy`, `scikit-learn`, `pyarrow`, `numba`, `matplotlib`, `yfinance`, `requests`, `PyYAML`, `python-dotenv`, `websockets`, `aiohttp`, `dash`, `plotly`. Optional, listed as comments in `requirements.txt`: `sqlalchemy` (`DatabaseDataAdapter`), `polars` (faster I/O) and `sentence-transformers` (RAG embeddings).
 
 ## Step 2: Build the Rust Kernel
 
@@ -56,19 +55,22 @@ Verify the build:
 ```bash
 python -c "import quant_core; print(f'{len(quant_core.list_strategies())} strategies loaded')"
 # Expected: 18 strategies loaded
+python -m pytest   # test paths come from pytest.ini
 ```
 
 ## Step 3: Download Sample Data
 
-The framework expects OHLCV data in CSV format under `data/<interval>/`. Use the included download script:
+The framework expects OHLCV data in CSV format under `data/<interval>/<SYMBOL>_<interval>.csv`. Use the included download script:
 
 ```bash
 python examples/download_multi_tf_data.py
 ```
 
-This downloads data for major crypto and stock symbols at multiple timeframes (1h, 4h, 1d) from Binance and yfinance.
+This downloads 15m, 1h, 4h and 1d bars for 9 Binance coins (BTC, ETH, BNB, SOL, XRP, ADA, DOGE, AVAX, DOT) and 6 US stocks (SPY, QQQ, NVDA, META, MSFT, AMZN; via yfinance, 15m limited to the last 60 days, 4h resampled from 1h within each session). Only closed bars are written. Where `api.binance.com` answers HTTP 451 (restricted locations), the script switches to `data-api.binance.vision`.
 
-The CSV format uses columns: `date`, `open`, `high`, `low`, `close`, `volume`.
+The CSV format uses columns: `date`, `open`, `high`, `low`, `close`, `volume`. `date` is the bar's open time.
+
+The coin and stock lists are today's large caps, so backtests on them carry survivorship bias; see [EXECUTION_MODEL.md](EXECUTION_MODEL.md#data).
 
 ## Step 4: Run Your First Backtest
 
@@ -153,8 +155,8 @@ print(result)
 ## Step 6: Run the Example Scripts
 
 ```bash
-# Simple MA crossover backtest
-python examples/example_ma_strategy.py
+# MA crossover with BacktestEngine on data/1d/SPY_1d.csv; plot saved to output/
+python examples/example_ma_strategy.py        # or: ... example_ma_strategy.py BTC
 
 # Multi-timeframe analysis
 python examples/multi_tf_backtest_example.py
@@ -165,6 +167,7 @@ python examples/paper_trading.py --symbols BTCUSDT --strategy MA --interval 4h
 
 ## Step 7: Explore Further
 
+- **Execution and cost assumptions** behind every backtest number: [docs/EXECUTION_MODEL.md](EXECUTION_MODEL.md)
 - **All 18 strategies** with parameters: [docs/STRATEGIES.md](STRATEGIES.md)
 - **Live/paper trading** setup: [docs/LIVE_TRADING.md](LIVE_TRADING.md)
 - **Architecture** deep dive: [docs/ARCHITECTURE.md](ARCHITECTURE.md)

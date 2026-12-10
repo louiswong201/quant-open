@@ -71,16 +71,26 @@ def sortino_ratio(
     daily_returns: np.ndarray,
     risk_free_rate: float = 0.0,
     periods_per_year: float = 252.0,
+    mar: Optional[float] = None,
 ) -> float:
-    """Sortino ratio: penalises only downside volatility."""
-    downside = daily_returns[daily_returns < 0]
-    if len(downside) < 2:
+    """Sortino ratio: penalises only downside volatility.
+
+    Sortino & Price (1994): annualised mean excess return over the minimum
+    acceptable return ``mar`` (annual; defaults to ``risk_free_rate``)
+    divided by the annualised downside deviation
+    ``sqrt(mean(min(r - mar / periods_per_year, 0) ** 2))`` taken over all
+    periods. Returns 0.0 when there is no shortfall.
+    """
+    rets = np.asarray(daily_returns, dtype=np.float64)
+    rets = rets[np.isfinite(rets)]
+    if len(rets) < 2:
         return 0.0
-    down_std = float(np.std(downside, ddof=1)) * math.sqrt(periods_per_year)
-    if down_std < 1e-12:
+    target = (risk_free_rate if mar is None else mar) / periods_per_year
+    shortfall = np.minimum(rets - target, 0.0)
+    down_dev = math.sqrt(float(np.mean(shortfall ** 2)) * periods_per_year)
+    if down_dev < 1e-12:
         return 0.0
-    ann_ret = float(np.mean(daily_returns)) * periods_per_year
-    return (ann_ret - risk_free_rate) / down_std
+    return (float(np.mean(rets)) - target) * periods_per_year / down_dev
 
 
 def max_drawdown(equity: np.ndarray) -> Tuple[float, int, int, int]:
@@ -143,14 +153,36 @@ def omega_ratio(
     return gains / losses
 
 
+def _cornish_fisher_valid(skew: float, excess_kurt: float, z: float) -> bool:
+    """True when the Cornish-Fisher quantile is increasing on [-|z|, |z|].
+
+    The expansion's derivative in z is ``a z^2 + (S/3) z + c`` (Maillard
+    2012, "A User's Guide to the Cornish Fisher Expansion"). Where it turns
+    negative, quantiles are out of order and the "VaR" can even be a gain;
+    for symmetric returns this happens around the median as soon as the
+    excess kurtosis exceeds 8.
+    """
+    a = excess_kurt / 8.0 - skew ** 2 / 6.0
+    b = skew / 3.0
+    c = 1.0 - excess_kurt / 8.0 + 5.0 * skew ** 2 / 36.0
+    lim = abs(z)
+    points = [-lim, lim]
+    if a != 0.0 and abs(b / (2.0 * a)) <= lim:
+        points.append(-b / (2.0 * a))
+    return all(a * u * u + b * u + c > 0.0 for u in points)
+
+
 def value_at_risk(
     daily_returns: np.ndarray,
     confidence: float = 0.95,
 ) -> float:
     """Cornish-Fisher VaR — adjusts for skewness and kurtosis (fat tails).
 
-    Falls back to historical percentile if insufficient data for moments.
-    Critical for crypto where returns have skew ~ -0.5 and kurtosis ~ 5+.
+    Falls back to the historical percentile if there is too little data for
+    moments, or when the sample skewness/kurtosis make the expansion
+    non-monotone up to the requested quantile (see
+    :func:`_cornish_fisher_valid`), as is common for fat-tailed strategy
+    returns: there it can understate the loss or even return a gain.
     """
     rets = daily_returns[np.isfinite(daily_returns)]
     if len(rets) < 30:
@@ -163,6 +195,8 @@ def value_at_risk(
     sigma = float(np.std(rets, ddof=1))
     skew = float(np.mean(((rets - mu) / sigma) ** 3)) if sigma > 1e-14 else 0.0
     excess_kurt = float(np.mean(((rets - mu) / sigma) ** 4) - 3.0) if sigma > 1e-14 else 0.0
+    if not _cornish_fisher_valid(skew, excess_kurt, z):
+        return float(np.percentile(rets, (1.0 - confidence) * 100.0))
     # Cornish-Fisher expansion
     z2 = z * z
     z3 = z2 * z
@@ -177,9 +211,8 @@ def conditional_var(
 ) -> float:
     """CVaR (Expected Shortfall) with Cornish-Fisher adjustment.
 
-    Uses the CF-adjusted VaR as the threshold, then averages losses
-    beyond it. More accurate than naive historical CVaR for fat-tailed
-    crypto returns.
+    Uses :func:`value_at_risk` as the threshold (Cornish-Fisher where valid,
+    historical otherwise), then averages the returns at or beyond it.
     """
     var = value_at_risk(daily_returns, confidence)
     rets = daily_returns[np.isfinite(daily_returns)]
@@ -189,37 +222,97 @@ def conditional_var(
     return float(np.mean(tail))
 
 
+EULER_MASCHERONI = 0.5772156649015329
+
+
+def expected_max_sharpe(n_trials: float, sr_variance: float) -> float:
+    """Expected maximum Sharpe ratio among ``n_trials`` unskilled trials.
+
+    Bailey & Lopez de Prado (2014), eq. (2): the trials' Sharpe estimates
+    scatter around zero with cross-trial variance ``sr_variance``; the result
+    is in the same units as ``sqrt(sr_variance)``.
+    """
+    if n_trials <= 1 or not sr_variance > 0:
+        return 0.0
+    z = ((1.0 - EULER_MASCHERONI) * sp_stats.norm.ppf(1.0 - 1.0 / n_trials)
+         + EULER_MASCHERONI * sp_stats.norm.ppf(1.0 - 1.0 / (n_trials * math.e)))
+    return math.sqrt(sr_variance) * max(float(z), 0.0)
+
+
+def probabilistic_sharpe_ratio(
+    sharpe: float,
+    n_obs: int,
+    benchmark_sharpe: float = 0.0,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
+) -> float:
+    """Probability that the true Sharpe exceeds ``benchmark_sharpe``.
+
+    Bailey & Lopez de Prado (2012). ``sharpe`` and ``benchmark_sharpe`` are
+    per-period (not annualised) and estimated from ``n_obs`` returns;
+    ``kurtosis`` is raw (3 for a normal distribution).
+    """
+    if n_obs < 2 or not math.isfinite(sharpe):
+        return 0.0
+    var = 1.0 - skewness * sharpe + (kurtosis - 1.0) / 4.0 * sharpe ** 2
+    z = (sharpe - benchmark_sharpe) * math.sqrt(n_obs - 1.0) / math.sqrt(max(var, 1e-12))
+    return float(sp_stats.norm.cdf(z))
+
+
+def deflated_sharpe_probability(
+    sharpe: float,
+    n_obs: int,
+    n_trials: float = 1,
+    sr_variance: Optional[float] = None,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
+    periods_per_year: float = 1.0,
+) -> float:
+    """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014) — higher is better.
+
+    Probability that the true Sharpe exceeds the expected maximum Sharpe of
+    ``n_trials`` unskilled trials, i.e. PSR against that benchmark;
+    ``n_trials=1`` gives PSR against zero.
+
+    ``sharpe`` and ``sr_variance`` (variance of the Sharpe estimates across the
+    trials) share the units set by ``periods_per_year``: 1 for per-period
+    values, e.g. 252 for Sharpes annualised from daily returns. Without
+    ``sr_variance`` the trials are taken as unskilled, independent and of the
+    same length, whose per-period Sharpes vary by ``1 / (n_obs - 1)``.
+    ``kurtosis`` is raw (3 for a normal distribution).
+    """
+    if n_obs < 2:
+        return 0.0
+    if sr_variance is None:
+        var_per_period = 1.0 / (n_obs - 1.0)
+    else:
+        var_per_period = sr_variance / periods_per_year
+    benchmark = expected_max_sharpe(n_trials, var_per_period)
+    return probabilistic_sharpe_ratio(
+        sharpe / math.sqrt(periods_per_year), n_obs, benchmark, skewness, kurtosis,
+    )
+
+
 def deflated_sharpe_ratio(
     observed_sharpe: float,
     n_trials: int,
     n_obs: int,
     skewness: float = 0.0,
     kurtosis_excess: float = 0.0,
+    *,
+    sr_variance: Optional[float] = None,
+    periods_per_year: float = 1.0,
 ) -> float:
-    """Deflated Sharpe Ratio p-value (Bailey & Lopez de Prado, 2014).
+    """Deflated Sharpe Ratio p-value, ``1 - deflated_sharpe_probability``.
 
-    Tests H0: the observed Sharpe is no better than the expected maximum
-    Sharpe from `n_trials` independent strategies with zero true Sharpe.
-    Returns p-value in [0, 1]; lower = more significant.
+    Tests H0: the true Sharpe is no better than the expected maximum Sharpe of
+    ``n_trials`` unskilled trials. Lower = more significant. ``observed_sharpe``
+    is per-period unless ``periods_per_year`` gives its annualisation factor.
     """
-    if n_trials < 1 or n_obs < 2:
-        return 1.0
-    euler_mascheroni = 0.5772156649
-    expected_max_sr = (
-        (1.0 - euler_mascheroni) * sp_stats.norm.ppf(1.0 - 1.0 / n_trials)
-        + euler_mascheroni * sp_stats.norm.ppf(1.0 - 1.0 / (n_trials * math.e))
+    return 1.0 - deflated_sharpe_probability(
+        observed_sharpe, n_obs, n_trials, sr_variance,
+        skewness, kurtosis_excess + 3.0, periods_per_year,
     )
-
-    se_sr = math.sqrt(
-        (1.0 + 0.5 * observed_sharpe ** 2
-         - skewness * observed_sharpe
-         + ((kurtosis_excess) / 4.0) * observed_sharpe ** 2)
-        / max(1, n_obs - 1)
-    )
-    if se_sr < 1e-15:
-        return 1.0
-    z = (observed_sharpe - expected_max_sr) / se_sr
-    return float(1.0 - sp_stats.norm.cdf(z))
 
 
 def kelly_fraction(daily_returns: np.ndarray, half_kelly: bool = True) -> float:
@@ -418,7 +511,7 @@ class PerformanceAnalyzer:
             "skewness": skew,
             "kurtosis_excess": kurt,
             "deflated_sharpe_pvalue": deflated_sharpe_ratio(
-                sr, n_trials, len(rets), skew, kurt,
+                sr, n_trials, len(rets), skew, kurt, periods_per_year=ppy,
             ),
             "kelly_fraction": kelly_fraction(rets, half_kelly=True),
             "final_value": float(equity[-1]),
