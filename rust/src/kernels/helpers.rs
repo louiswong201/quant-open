@@ -11,6 +11,23 @@ pub struct CostParams {
     pub sl_slip: f64,
 }
 
+impl CostParams {
+    /// Frictionless 1x execution with the portfolio stop disabled.
+    pub fn neutral() -> Self {
+        Self {
+            sb: 1.0,
+            ss: 1.0,
+            cm: 0.0,
+            lev: 1.0,
+            dc: 0.0,
+            dc_short: 0.0,
+            sl: f64::INFINITY,
+            pfrac: 1.0,
+            sl_slip: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct SimState {
     pub pos: i32,
@@ -33,6 +50,17 @@ impl SimState {
             pk: 1.0,
             mdd: 0.0,
             nt: 0,
+        }
+    }
+
+    /// Position held from the next bar's open, once the pending order fills.
+    #[inline(always)]
+    pub fn target(&self) -> i32 {
+        match self.pend {
+            1 | 3 => 1,
+            -1 | -3 => -1,
+            2 | -2 => 0,
+            _ => self.pos,
         }
     }
 
@@ -140,12 +168,14 @@ pub fn fx_lev(
 }
 
 /// Stop-loss exit check using intra-bar high/low.
+/// The stop fills at the stop level, or at the open when the bar opens beyond it.
 /// Returns (pos, ep, tr, trade_count).
 #[inline(always)]
 pub fn sl_exit(
     pos: i32,
     ep: f64,
     mut tr: f64,
+    oi: f64,
     hi: f64,
     li: f64,
     cp: &CostParams,
@@ -153,22 +183,24 @@ pub fn sl_exit(
     if pos == 0 || ep <= 0.0 {
         return (pos, ep, tr, 0);
     }
-    let pnl = if pos == 1 {
-        let raw = (li * cp.ss * (1.0 - cp.cm)) / (ep * (1.0 + cp.cm));
-        (raw - 1.0) * cp.lev
-    } else {
-        let denom = hi * cp.sb * (1.0 + cp.cm);
-        let raw = if denom > 0.0 {
-            (ep * (1.0 - cp.cm)) / denom
+    let pnl_at = |px: f64| -> f64 {
+        if pos == 1 {
+            let raw = (px * cp.ss * (1.0 - cp.cm)) / (ep * (1.0 + cp.cm));
+            (raw - 1.0) * cp.lev
         } else {
-            1.0
-        };
-        (raw - 1.0) * cp.lev
+            let denom = px * cp.sb * (1.0 + cp.cm);
+            let raw = if denom > 0.0 {
+                (ep * (1.0 - cp.cm)) / denom
+            } else {
+                1.0
+            };
+            (raw - 1.0) * cp.lev
+        }
     };
-    if pnl >= -cp.sl {
+    if pnl_at(if pos == 1 { li } else { hi }) >= -cp.sl {
         return (pos, ep, tr, 0);
     }
-    let actual_loss = cp.sl + cp.sl_slip;
+    let actual_loss = cp.sl.max(-pnl_at(oi)) + cp.sl_slip;
     let deployed = deploy(tr, cp.pfrac);
     tr -= deployed * actual_loss;
     if tr < 0.01 {
@@ -201,86 +233,127 @@ pub fn mtm_lev(pos: i32, tr: f64, ci: f64, ep: f64, cp: &CostParams) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Signal-only execution: takes a signal array and simulates equity
+// Per-bar recording
 // ---------------------------------------------------------------------------
 
-/// Execute a pre-computed signal array through the unified cost model.
+/// Observer called once per processed bar, after that bar's decision.
+/// `NoRecord` compiles to nothing, so un-instrumented runs stay as fast as before.
+pub trait Recorder {
+    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams);
+}
+
+pub struct NoRecord;
+
+impl Recorder for NoRecord {
+    #[inline(always)]
+    fn bar(&mut self, _i: usize, _st: &SimState, _ci: f64, _cp: &CostParams) {}
+}
+
+/// Per-bar path of one run: equity marked at bar i's close, executed position
+/// after bar i, and the target decided at bar i's close (held from bar i+1's open).
+/// Bars before a kernel's warm-up stay flat at equity 1.0.
+pub struct PathRecord {
+    pub equity: Vec<f64>,
+    pub position: Vec<i32>,
+    pub target: Vec<i8>,
+}
+
+impl PathRecord {
+    pub fn new(n: usize) -> Self {
+        Self {
+            equity: vec![1.0; n],
+            position: vec![0; n],
+            target: vec![0; n],
+        }
+    }
+
+    /// Sets the last equity point to the final equity, which includes closing
+    /// any open position at the last close.
+    pub fn close(&mut self, ret: f64) {
+        if let Some(last) = self.equity.last_mut() {
+            *last = 1.0 + ret / 100.0;
+        }
+    }
+}
+
+impl Recorder for PathRecord {
+    #[inline(always)]
+    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams) {
+        self.equity[i] = mtm_lev(st.pos, st.tr, ci, st.ep, cp);
+        self.position[i] = st.pos;
+        self.target[i] = st.target() as i8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bar loop
+// ---------------------------------------------------------------------------
+
+/// The execution loop shared by every strategy kernel over bars `start..n`.
 ///
-/// `signals[i]` = target position: 1=long, -1=short, 0=flat.
-/// Execution uses bar i's open (next-open model).
+/// Each bar fills the pending order at the open, applies the intrabar stop and
+/// marks to market; then `decide(i, st, filled)` may set `st.pend` from bar i's
+/// close, where `filled` is the order that was pending at bar i's open.
+/// `decide` is skipped on the bar the account is liquidated.
+#[inline(always)]
+pub fn run_bars<R, F>(
+    c: &[f64], o: &[f64], h: &[f64], l: &[f64],
+    start: usize, cp: &CostParams, rec: &mut R, mut decide: F,
+) -> (f64, f64, i64)
+where
+    R: Recorder,
+    F: FnMut(usize, &mut SimState, i32),
+{
+    let mut st = SimState::new();
+    for i in start..c.len() {
+        let filled = st.pend;
+        if !process_bar(&mut st, o[i], h[i], l[i], c[i], cp) {
+            decide(i, &mut st, filled);
+        }
+        rec.bar(i, &st, c[i], cp);
+    }
+    st.finalize(c, cp)
+}
+
+/// Pending order that moves position `pos` to `target`.
+#[inline(always)]
+fn order_for(target: i32, pos: i32) -> i32 {
+    if target == pos {
+        0
+    } else if pos == 0 {
+        target
+    } else if target == 0 {
+        2
+    } else if target == 1 {
+        3
+    } else {
+        -3
+    }
+}
+
+/// Execute a target-position array through the unified cost model.
+///
+/// `signals[i]` = target position decided at bar i's close (1=long, -1=short,
+/// 0=flat), filled at bar i+1's open. Executing a kernel's recorded targets
+/// under the same costs reproduces that kernel's run exactly.
 /// Returns (return_pct, max_dd_pct, trade_count).
-pub fn execute_signals(
+pub fn execute_signals<R: Recorder>(
     signals: &[i8],
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams,
+    cp: &CostParams, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < 2 || signals.len() != n {
         return (0.0, 0.0, 0);
     }
     let mut st = SimState::new();
+    st.pend = order_for(signals[0] as i32, st.pos);
     for i in 1..n {
-        // Execute at bar i's open based on signal from bar i-1
-        let target = signals[i - 1] as i32;
-
-        // Determine pending action from target vs current position
-        if target == st.pos {
-            st.pend = 0; // Hold
-        } else if st.pos == 0 {
-            st.pend = target; // Enter: 1 or -1
-        } else if target == 0 {
-            st.pend = 2; // Exit
-        } else {
-            // Reverse: need to exit then enter opposite
-            st.pend = if target == 1 { 3 } else { -3 };
-        }
-
-        if process_bar(&mut st, o[i], h[i], l[i], c[i], cp) {
-            continue; // Liquidated
-        }
+        process_bar(&mut st, o[i], h[i], l[i], c[i], cp);
+        st.pend = order_for(signals[i] as i32, st.pos);
+        rec.bar(i, &st, c[i], cp);
     }
     st.finalize(c, cp)
-}
-
-/// Execute signals and return per-bar equity curve.
-pub fn execute_signals_detailed(
-    signals: &[i8],
-    c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams,
-) -> (Vec<f64>, f64, f64, i64, Vec<i32>) {
-    let n = c.len();
-    let mut eq_arr = vec![1.0; n];
-    let mut pos_arr = vec![0i32; n];
-    if n < 2 || signals.len() != n {
-        return (eq_arr, 0.0, 0.0, 0, pos_arr);
-    }
-    let mut st = SimState::new();
-    for i in 1..n {
-        let target = signals[i - 1] as i32;
-        if target == st.pos {
-            st.pend = 0;
-        } else if st.pos == 0 {
-            st.pend = target;
-        } else if target == 0 {
-            st.pend = 2;
-        } else {
-            st.pend = if target == 1 { 3 } else { -3 };
-        }
-
-        if process_bar(&mut st, o[i], h[i], l[i], c[i], cp) {
-            eq_arr[i] = 0.01;
-            pos_arr[i] = 0;
-            continue;
-        }
-        eq_arr[i] = mtm_lev(st.pos, st.tr, c[i], st.ep, cp);
-        pos_arr[i] = st.pos;
-    }
-    let (ret, mdd, nt) = st.finalize(c, cp);
-    // Update last bar equity
-    if n > 0 {
-        eq_arr[n - 1] = 1.0 + ret / 100.0;
-    }
-    (eq_arr, ret, mdd, nt, pos_arr)
 }
 
 #[inline(always)]
@@ -315,7 +388,7 @@ pub fn process_bar(
         st.ep = 0.0;
         return true;
     }
-    let (pos2, ep2, tr2, tc2) = sl_exit(st.pos, st.ep, st.tr, hi, li, cp);
+    let (pos2, ep2, tr2, tc2) = sl_exit(st.pos, st.ep, st.tr, oi, hi, li, cp);
     st.pos = pos2;
     st.ep = ep2;
     st.tr = tr2;

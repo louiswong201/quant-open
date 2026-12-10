@@ -34,8 +34,15 @@ class AlertManager:
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for i, r in enumerate(results):
             if isinstance(r, Exception):
-                logger.warning("Alert channel %d failed: %s", i, r)
+                logger.warning("Alert channel %d failed: %s", i, self._redact(str(r)))
         return list(results)
+
+    def _redact(self, text: str) -> str:
+        """Strip credentials (bot token, webhook URL) from error text before logging."""
+        for secret in (self._telegram_token, self._discord_webhook):
+            if secret:
+                text = text.replace(str(secret), "***")
+        return text
 
     async def _send_console(self, level: str, title: str, body: str) -> None:
         msg = f"[{level}] {title}: {body}"

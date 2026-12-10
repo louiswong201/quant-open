@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Mapping, Tuple, Union
+from urllib.parse import quote
 
 try:
     from dotenv import load_dotenv
@@ -15,6 +16,16 @@ try:
     import yaml
 except ImportError:
     yaml = None
+
+
+def _format_param(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        # Binance rejects exponent notation such as 1e-05.
+        text = f"{value:.15f}".rstrip("0").rstrip(".")
+        return text or "0"
+    return str(value)
 
 
 class CredentialManager:
@@ -49,9 +60,23 @@ class CredentialManager:
             v2 = v2 if v2 is not None else exc_cfg.get(ck2, "")
         return (v1 or "").strip(), str(v2 or "").strip()
 
-    def sign_request(self, params: dict, secret: str) -> str:
-        """Binance HMAC-SHA256 signature."""
+    @staticmethod
+    def encode_params(params: Mapping[str, Any]) -> str:
+        """URL-encode params in insertion order (the string that goes on the wire)."""
+        return "&".join(
+            f"{quote(str(k), safe='')}={quote(_format_param(v), safe='')}"
+            for k, v in params.items()
+        )
+
+    def sign_request(self, params: Union[Mapping[str, Any], str], secret: str) -> str:
+        """Binance HMAC-SHA256 signature.
+
+        Binance verifies the HMAC over the exact ``totalParams`` string it
+        receives (query string + body), so the signed string must be the one
+        that is sent. A mapping is encoded with :meth:`encode_params`
+        (insertion order); pass that same string to the HTTP request.
+        """
         import hmac
         import hashlib
-        query = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
-        return hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
+        payload = params if isinstance(params, str) else self.encode_params(params)
+        return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()

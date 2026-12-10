@@ -39,6 +39,17 @@ class Broker(ABC):
         """当前可用资金（元）。"""
         pass
 
+    def get_equity(self, prices: Optional[Dict[str, float]] = None) -> float:
+        """Account equity (net liquidation value) at ``prices``.
+
+        Default assumes a cash account: cash + sum(qty * price). Margin
+        brokers override this with wallet balance + unrealized PnL.
+        """
+        prices = prices or {}
+        return self.get_cash() + sum(
+            float(qty) * float(prices.get(sym, 0.0)) for sym, qty in self.get_positions().items()
+        )
+
     def get_account_summary(self) -> Dict[str, Any]:
         """可选：总资产、持仓市值等，便于与策略侧对齐。默认用 get_positions + get_cash 即可。"""
         return {
@@ -69,4 +80,8 @@ class Broker(ABC):
         return self.get_cash()
 
     def get_margin_ratio(self) -> float:
+        return 1.0
+
+    def get_leverage(self, symbol: str = "") -> float:
+        """Leverage applied to new positions in ``symbol`` (1.0 = fully funded)."""
         return 1.0

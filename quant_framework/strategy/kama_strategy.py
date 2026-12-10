@@ -74,6 +74,8 @@ class KAMAStrategy(BaseStrategy):
         self.atr_stop_mult = atr_stop_mult
         self._min_lookback = max(er_period, atr_period) + 2
         self._prev_kama = None
+        # symbol -> (source close array, KAMA of close[:i + 1])
+        self._kama_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 
     @property
     def kernel_name(self) -> str:
@@ -111,11 +113,15 @@ class KAMAStrategy(BaseStrategy):
         if close is None:
             return None
 
-        # Compute KAMA on the slice up to (and including) bar i — cache to avoid O(n^2)
+        # Compute KAMA on the slice up to (and including) bar i.  The cache is
+        # per symbol and keeps a reference to the source array, so another
+        # symbol or dataset with the same length never reuses its values.
         close_slice = close[: i + 1]
-        if not hasattr(self, '_cached_kama') or len(close_slice) != len(self._cached_kama):
-            self._cached_kama = self._calc_kama(np.ascontiguousarray(close_slice, dtype=np.float64))
-        kama = self._cached_kama
+        cached = self._kama_cache.get(symbol)
+        if cached is None or cached[0] is not close or len(cached[1]) != len(close_slice):
+            cached = (close, self._calc_kama(np.ascontiguousarray(close_slice, dtype=np.float64)))
+            self._kama_cache[symbol] = cached
+        kama = cached[1]
         idx = len(kama) - 1
         k_now = kama[idx]
         k_prev = kama[idx - 1] if idx > 0 else k_now

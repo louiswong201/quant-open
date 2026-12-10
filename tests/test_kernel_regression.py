@@ -39,16 +39,21 @@ from quant_framework.backtest import (
 # This avoids stale references when commission, grids, or Rust engine changes.
 FROZEN_REFS = None  # Populated by fixture
 
+_COST_KEYS = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
+
+
+def _kw(costs):
+    """Kernel cost arguments, always passed by keyword."""
+    return {k: costs[k] for k in _COST_KEYS}
+
+
 def _generate_frozen_refs(ohlc, costs):
     """Generate reference values from current engine + config."""
     c, o, h, l = ohlc
-    sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-    lev, dc = costs["lev"], costs["dc"]
-    sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
     refs = {}
     for name in KERNEL_NAMES:
         params = DEFAULT_PARAM_GRIDS[name][0]
-        r, d, t = eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        r, d, t = eval_kernel(name, params, c, o, h, l, **_kw(costs))
         refs[name] = (r, d, t)
     return refs
 
@@ -94,14 +99,11 @@ class TestKernelReproducibility:
     @pytest.mark.parametrize("name", KERNEL_NAMES)
     def test_deterministic(self, name, ohlc, costs):
         c, o, h, l = ohlc
-        sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-        lev, dc = costs["lev"], costs["dc"]
-        sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
 
         params = DEFAULT_PARAM_GRIDS[name][0]
 
-        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        r2, d2, t2 = eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, **_kw(costs))
+        r2, d2, t2 = eval_kernel(name, params, c, o, h, l, **_kw(costs))
 
         assert r1 == r2, f"{name}: return not reproducible"
         assert d1 == d2, f"{name}: drawdown not reproducible"
@@ -116,14 +118,11 @@ class TestDetailedConsistency:
     @pytest.mark.parametrize("name", KERNEL_NAMES)
     def test_match(self, name, ohlc, costs):
         c, o, h, l = ohlc
-        sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-        lev, dc = costs["lev"], costs["dc"]
-        sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
 
         params = DEFAULT_PARAM_GRIDS[name][0]
 
-        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        r2, d2, t2, eq, fpos, _pos_arr = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, **_kw(costs))
+        r2, d2, t2, eq, fpos, _pos_arr = eval_kernel_detailed(name, params, c, o, h, l, **_kw(costs))
 
         assert abs(r1 - r2) < 0.01, f"{name}: ret mismatch {r1} vs {r2}"
         assert abs(d1 - d2) < 0.01, f"{name}: dd mismatch {d1} vs {d2}"
@@ -135,14 +134,11 @@ class TestDetailedConsistency:
     def test_position_matches_detailed(self, name, ohlc, costs):
         """eval_kernel_position must return the same position as eval_kernel_detailed."""
         c, o, h, l = ohlc
-        sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-        lev, dc = costs["lev"], costs["dc"]
-        sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
 
         params = DEFAULT_PARAM_GRIDS[name][0]
 
-        _, _, _, _, fpos_d, _ = eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        fpos_p = eval_kernel_position(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        _, _, _, _, fpos_d, _ = eval_kernel_detailed(name, params, c, o, h, l, **_kw(costs))
+        fpos_p = eval_kernel_position(name, params, c, o, h, l, **_kw(costs))
 
         assert fpos_d == fpos_p, f"{name}: position mismatch {fpos_d} vs {fpos_p}"
 
@@ -155,13 +151,10 @@ class TestFrozenReferences:
     @pytest.mark.parametrize("name", KERNEL_NAMES)
     def test_frozen(self, name, ohlc, costs):
         c, o, h, l = ohlc
-        sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-        lev, dc = costs["lev"], costs["dc"]
-        sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
 
         params = DEFAULT_PARAM_GRIDS[name][0]
-        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        r2, d2, t2 = eval_kernel(name, params, c.copy(), o.copy(), h.copy(), l.copy(), sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        r1, d1, t1 = eval_kernel(name, params, c, o, h, l, **_kw(costs))
+        r2, d2, t2 = eval_kernel(name, params, c.copy(), o.copy(), h.copy(), l.copy(), **_kw(costs))
 
         assert abs(r1 - r2) < 1e-10, f"{name}: ret not reproducible {r1} vs {r2}"
         assert abs(d1 - d2) < 1e-10, f"{name}: dd not reproducible {d1} vs {d2}"
@@ -186,16 +179,10 @@ class TestCostMonotonicity:
         co_lo = config_to_kernel_costs(cfg_lo)
         co_hi = config_to_kernel_costs(cfg_hi)
 
-        r_lo, _, _ = eval_kernel("MA", params, c, o, h, l,
-                                 co_lo["sb"], co_lo["ss"], co_lo["cm"],
-                                 co_lo["lev"], co_lo["dc"],
-                                 co_lo["sl"], co_lo["pfrac"], co_lo["sl_slip"])
-        r_hi, _, _ = eval_kernel("MA", params, c, o, h, l,
-                                 co_hi["sb"], co_hi["ss"], co_hi["cm"],
-                                 co_hi["lev"], co_hi["dc"],
-                                 co_hi["sl"], co_hi["pfrac"], co_hi["sl_slip"])
+        r_lo, _, _ = eval_kernel("MA", params, c, o, h, l, **_kw(co_lo))
+        r_hi, _, _ = eval_kernel("MA", params, c, o, h, l, **_kw(co_hi))
 
-        assert r_hi <= r_lo + 0.01, "Higher commission must not improve return"
+        assert r_hi < r_lo, f"Higher commission must lower return ({r_hi} vs {r_lo})"
 
 
 # ── 4. scan_all_kernels ─────────────────────────────────────────────

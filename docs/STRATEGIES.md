@@ -244,6 +244,22 @@ Strategies that combine multiple indicators: **MultiFactor**, **Consensus**.
 
 ---
 
+## Python Strategy Classes
+
+`quant_framework.strategy` also has `BaseStrategy` subclasses for the event engine (`BacktestEngine.run(strategy, df)`). Their labels, filters and sizing are point-in-time; items marked **(changed in this fix series)** behave differently from earlier versions:
+
+| Class | Point-in-time behaviour |
+|---|---|
+| `MLStrategy` | Trains on features at bar *t* against the direction of the *next* bar's return; the current bar, whose label is unknown, is left out of training. **(changed in this fix series)** |
+| `LorentzianClassificationStrategy` | Training bar *j* is labelled `sign(close[j + lookback_bars] − close[j])`, and only bars whose label is known at bar *i* (`j + lookback_bars ≤ i`) are used. Entries need ADX ≥ `adx_threshold`. **(changed in this fix series)** |
+| `KAMAStrategy` | The fast-path KAMA cache is kept per symbol, so multi-symbol runs don't reuse another symbol's values. **(changed in this fix series)** |
+| `CrossSectionalMomentum` | Rebalances on bars 1, 1 + `rebalance_freq`, …; `rebalance_freq=1` rebalances every bar. Pass `universe=` (`UniverseManager`, `CryptoUniverse` or a callable) to rank only point-in-time members; without it a survivorship warning is logged. **(changed in this fix series)** |
+| `AdaptiveRegimeEnsemble`, `MicrostructureMomentum` | Entries are sized by inverse volatility instead of the engine's full-NAV default. **(changed in this fix series)** |
+
+VPIN (`alpha.order_flow`, `quant_core.rust_vpin`, used by `MicrostructureMomentum`) sizes volume buckets from the volume seen up to each bar and only reports completed buckets, so values never depend on later bars. Early values, before about `n_buckets` buckets have filled, are noisy. **(changed in this fix series)**
+
+---
+
 ## Adding a Custom Strategy
 
 ### Option 1: Register a Python Strategy

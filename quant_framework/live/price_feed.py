@@ -16,6 +16,25 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol
 
 import numpy as np
+
+
+class FeedDeadError(RuntimeError):
+    """A price feed gave up (e.g. too many reconnects); no more bars or ticks will arrive."""
+
+
+def _closed_klines(data: Any, now_ms: Optional[float] = None) -> List[Any]:
+    """Binance /klines rows whose bar has closed.
+
+    The last row of a /klines response is the still-forming candle; rows
+    carry their close time at index 6.  Without it, the last row is dropped.
+    """
+    if not isinstance(data, list):
+        return []
+    rows = [k for k in data if isinstance(k, (list, tuple)) and len(k) > 5]
+    if rows and all(len(k) > 6 for k in rows):
+        now_ms = time.time() * 1000.0 if now_ms is None else now_ms
+        return [k for k in rows if float(k[6]) < now_ms]
+    return rows[:-1]
 import pandas as pd
 
 try:
@@ -381,7 +400,7 @@ class BinanceFeed:
             async with aiohttp.ClientSession() as sess:
                 async with sess.get(url) as resp:
                     data = await resp.json()
-            for k in data:
+            for k in _closed_klines(data):
                 bar = BarEvent(
                     symbol=self._symbol,
                     timestamp=datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc),
@@ -603,7 +622,7 @@ class BinanceCombinedFeed:
                 try:
                     async with sess.get(url) as resp:
                         data = await resp.json()
-                    for k in data:
+                    for k in _closed_klines(data):
                         bar = BarEvent(
                             symbol=self._symbol,
                             timestamp=datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc),
@@ -754,10 +773,8 @@ class BinanceCombinedFeed:
                     try:
                         async with sess.get(url) as resp:
                             data = await resp.json()
-                        if not isinstance(data, list):
-                            continue
                         filled = 0
-                        for k in data:
+                        for k in _closed_klines(data):
                             bar_ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc)
                             # Only add bars that are newer than the last bar in window
                             last_bar_ts = window.last_timestamp() if hasattr(window, 'last_timestamp') else None
@@ -992,7 +1009,12 @@ class PriceFeedManager:
             mfeed._bar_callbacks = [_dispatch_multi_bar]
             tasks.append(asyncio.create_task(mfeed.run()))
 
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        failures = [r for r in results if isinstance(r, Exception)]
+        if failures:
+            for exc in failures:
+                logger.critical("Price feed stopped with an error: %s", exc)
+            raise FeedDeadError(f"{len(failures)} price feed(s) died: {failures[0]}") from failures[0]
 
     def get_window(self, symbol: str, interval: Optional[str] = None) -> pd.DataFrame:
         mfeed = self._multi_tf_feeds.get(symbol)

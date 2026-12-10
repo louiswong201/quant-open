@@ -8,8 +8,9 @@ deterministic results and minimal overhead inside the backtest loop.
 
 References
 ----------
-- Ledoit & Wolf (2004) "A well-conditioned estimator for large-dimensional
-  covariance matrices" Journal of Multivariate Analysis 88(2):365-411
+- Ledoit & Wolf (2004) "Honey, I Shrunk the Sample Covariance Matrix"
+  Journal of Portfolio Management 30(4):110-119 (constant-correlation
+  target; reference code covCor.m)
 - Chen, Wiesel, Eldar & Hero (2010) "Shrinkage Algorithms for MMSE
   Covariance Estimation" IEEE Trans. Signal Processing 58(10):5016-5029
 """
@@ -127,25 +128,14 @@ def ledoit_wolf_shrinkage(returns: np.ndarray) -> np.ndarray:
     # rho_diag: sum of diagonal elements of pi (same as pi for diag)
     rho_diag = np.diag(pi_mat).sum()
 
-    # rho_off: sum over i≠j of (pi_ij * std_j/std_i + pi_ji * std_i/std_j) / 2
-    # Approximation: rho_off ≈ r_bar/2 * sum_{i≠j} (sqrt(var_j/var_i) + sqrt(var_i/var_j)) * pi_ij_term
-    # Simplified (Ledoit-Wolf 2004 Theorem 1):
-    # Vectorized theta_mat computation (replaces O(N^2) Python loop)
-    # For each pair (i,j), compute: r_bar * 0.5 * (sqrt(var_j/var_i) + sqrt(var_i/var_j)) * term_ij
-    # where term_ij = mean((x_i * x_j)^2) - s_ij^2
+    # rho_off = r_bar * sum_{i≠j} sqrt(s_jj / s_ii) * theta_ii,ij with
+    # theta_ii,ij = mean(x_i^3 x_j) - s_ii * s_ij, the asymptotic covariance
+    # of s_ii and s_ij (Ledoit-Wolf 2004, appendix; covCor.m).
+    theta_mat = (X ** 3).T @ X / T - var[:, None] * S
+    np.fill_diagonal(theta_mat, 0.0)
+    ratio = np.sqrt(np.outer(1.0 / var_safe, var_safe))  # (N, N): sqrt(var_j / var_i)
 
-    X2 = X ** 2  # (T, N)
-    cross_sq = (X2.T @ X2) / T  # (N, N): E[(X_i X_j)^2] for i,j
-    term_mat = cross_sq - S ** 2  # (N, N)
-
-    # sqrt(var_j/var_i) + sqrt(var_i/var_j) matrix
-    ratio = np.sqrt(np.outer(var_safe, 1.0 / var_safe))  # (N, N): sqrt(var_i/var_j)
-    sym_ratio = 0.5 * (ratio + ratio.T)  # symmetric: 0.5*(sqrt(vj/vi) + sqrt(vi/vj))
-
-    theta_mat = r_bar * sym_ratio * term_mat
-    np.fill_diagonal(theta_mat, 0.0)  # Exclude diagonal
-
-    rho_hat = rho_diag + theta_mat.sum()
+    rho_hat = rho_diag + r_bar * (ratio * theta_mat).sum()
 
     # kappa = (pi - rho) / gamma
     kappa = (pi_hat - rho_hat) / gamma_hat if gamma_hat > 1e-20 else 0.0

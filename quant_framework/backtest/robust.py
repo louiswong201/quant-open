@@ -84,7 +84,7 @@ def _run_robust_kernel(
     total_trials = n_trials or (len(windows) * len(param_sets))
     costs = config_to_kernel_costs(engine.config)
     sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-    lev, dc = costs["lev"], costs["dc"]
+    lev, dc, dc_short = costs["lev"], costs["dc"], costs["dc_short"]
     sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
 
     results: List[Dict[str, Any]] = []
@@ -122,7 +122,8 @@ def _run_robust_kernel(
 
                 ret_pct, max_dd_pct, n_trades, eq_curve, _fpos, _parr = eval_kernel_detailed(
                     kernel_name, kernel_params, c, o, h, l,
-                    sb, ss, cm, lev, dc, sl, pfrac, sl_slip,
+                    sb=sb, ss=ss, cm=cm, lev=lev, dc=dc, dc_short=dc_short,
+                    sl=sl, pfrac=pfrac, sl_slip=sl_slip,
                 )
 
                 final_value = float(eq_curve[-1]) if len(eq_curve) > 0 else ic
@@ -133,7 +134,9 @@ def _run_robust_kernel(
                 if len(pv) > 1:
                     dr[1:] = np.diff(pv) / np.where(pv[:-1] > 0, pv[:-1], 1.0)
 
-                analyzer = PerformanceAnalyzer(risk_free_rate=risk_free_rate)
+                analyzer = PerformanceAnalyzer(
+                    risk_free_rate=risk_free_rate, periods_per_year=costs["bars_per_year"],
+                )
                 perf = analyzer.analyze(pv, dr, ic, n_trials=total_trials)
 
             except Exception as exc:
@@ -188,7 +191,10 @@ def _run_robust_python(
     risk_free_rate: float = 0.03,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Original Python-path robust backtest (~500 runs/s)."""
-    analyzer = PerformanceAnalyzer(risk_free_rate=risk_free_rate)
+    analyzer = PerformanceAnalyzer(
+        risk_free_rate=risk_free_rate,
+        periods_per_year=getattr(engine.config, "bars_per_year", 252.0),
+    )
     total_trials = n_trials or (len(windows) * len(param_sets))
 
     results: List[Dict[str, Any]] = []

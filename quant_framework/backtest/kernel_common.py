@@ -8,6 +8,7 @@ and config translation utilities used across all strategy kernels.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Dict
 
 import numpy as np
@@ -493,25 +494,22 @@ def _fx_lev(pend, pos, ep, oi, tr, sb, ss, cm, lev, daily_cost, dc_short, pfrac)
 
 
 
-def _sl_exit(pos, ep, tr, hi, li, sb, ss, cm, lev, sl, pfrac, sl_slip):
+def _sl_exit(pos, ep, tr, oi, hi, li, sb, ss, cm, lev, sl, pfrac, sl_slip):
+    """Same rule as the Rust kernels' sl_exit: trigger on the bar's adverse
+    extreme, book max(sl, loss at the open) + sl_slip."""
     if pos == 0 or ep <= 0:
         return pos, ep, tr, 0
-    if pos == 1:
-        # For long: worst intra-bar price is low; apply sl_slip to worsen exit
-        exit_price = li * (1.0 - sl_slip)
-        raw = (exit_price * ss * (1.0 - cm)) / (ep * (1.0 + cm))
-        pnl = (raw - 1.0) * lev
-    else:
-        # For short: worst intra-bar price is high; apply sl_slip to worsen exit
-        exit_price = hi * (1.0 + sl_slip)
-        denom = exit_price * sb * (1.0 + cm)
-        raw = (ep * (1.0 - cm)) / denom if denom > 0 else 1.0
-        pnl = (raw - 1.0) * lev
-    if pnl >= -sl:
+
+    def pnl_at(px):
+        if pos == 1:
+            return ((px * ss * (1.0 - cm)) / (ep * (1.0 + cm)) - 1.0) * lev
+        denom = px * sb * (1.0 + cm)
+        return (((ep * (1.0 - cm)) / denom if denom > 0 else 1.0) - 1.0) * lev
+
+    if pnl_at(li if pos == 1 else hi) >= -sl:
         return pos, ep, tr, 0
-    deployed = _deploy(tr, pfrac)
-    # Use the actual PnL (which already includes sl_slip via exit_price)
-    tr += deployed * pnl
+    actual_loss = max(sl, -pnl_at(oi)) + sl_slip
+    tr -= _deploy(tr, pfrac) * actual_loss
     if tr < 0.01:
         tr = 0.01
     return 0, 0.0, tr, 1
@@ -593,7 +591,7 @@ def _equity_from_fused_positions(fused_pos, c, o, h, l, sb, ss, cm, lev, dc, dc_
         if liq:
             pos = 0; ep = 0.0; eq_arr[i] = tr; continue
 
-        pos, ep, tr, tc2 = _sl_exit(pos, ep, tr, h[i], l[i], sb, ss, cm, lev, sl, pfrac, sl_slip)
+        pos, ep, tr, tc2 = _sl_exit(pos, ep, tr, o[i], h[i], l[i], sb, ss, cm, lev, sl, pfrac, sl_slip)
         nt += tc2
 
         eq = _mtm_lev(pos, tr, c[i], ep, sb, ss, cm, lev, sl, pfrac)
@@ -623,16 +621,16 @@ POSITION_FRAC: Dict[int, float] = {
 }
 
 
-def scale_funding_for_leverage(daily_rate: float, leverage: float, bars_per_day: int) -> float:
-    """Scale daily funding rate for leverage and bar frequency.
+def scale_funding_for_leverage(daily_rate: float, leverage: float, bars_per_day: float) -> float:
+    """Per-bar funding as a fraction of deployed margin, with a leverage surcharge.
 
-    Funding cost increases super-linearly with leverage because:
-    1. More notional = more funding paid (linear)
-    2. Higher leverage = higher margin utilization = exchange charges more (quadratic)
-
-    Returns per-bar funding cost.
+    ``daily_rate / bars_per_day * leverage * (1 + 0.02 * leverage)`` for
+    ``leverage > 1``, else ``daily_rate / bars_per_day``.  The ``leverage``
+    factor converts the notional rate into a rate on margin; the
+    ``1 + 0.02 * leverage`` surcharge is a heuristic for higher funding at
+    high margin utilization (+6% at 3x, +20% at 10x), not an exchange rule.
     """
-    per_bar = daily_rate / max(bars_per_day, 1)
+    per_bar = daily_rate / bars_per_day if bars_per_day > 0 else daily_rate
     if leverage > 1.0:
         per_bar *= leverage * (1.0 + 0.02 * leverage)
     return per_bar
@@ -641,44 +639,83 @@ def scale_funding_for_leverage(daily_rate: float, leverage: float, bars_per_day:
 def config_to_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
     """Translate BacktestConfig into the flat cost params kernels expect.
 
-    NOTE: Kernel costs are PRE-SCALED for leverage. The BacktestEngine path
-    should use the SAME scaling via ``scale_funding_for_leverage()`` to ensure
-    consistent funding cost modelling across all execution paths.
+    Kernel cost model (``rust/src/kernels/helpers.rs``, mirrored by the
+    Python helpers above).  ``tr`` is equity as a multiple of initial capital.
 
-    Limitation: Kernels use proportional-only commission (``cm``).
-    Fixed per-order commissions (``commission_fixed_buy/sell``) and
-    per-share commissions (``commission_per_share``) are NOT applied in
-    the kernel path.  Use the Python ``BacktestEngine``/``FillSimulator``
-    path for IBKR-style per-share cost models.
+    * Fills: a signal on bar i's close fills at bar i+1's open (the
+      ``market_fill_mode`` field is ignored).  Entries/exits pay slippage
+      ``sb = 1 + buy_bps * sqrt(lev)`` / ``ss = 1 - sell_bps * sqrt(lev)``.
+    * Commission ``cm``: one rate charged on both legs, P&L ratio
+      ``(exit * (1 - cm)) / (entry * (1 + cm))``.  It is the mean of
+      ``effective_commission_pct_buy/sell`` — the rates the Python engines
+      charge — so a round trip costs buy + sell.  Fixed and per-share
+      commissions are not modelled.
+    * Sizing: a trade deploys ``tr * pfrac`` of margin, capped at ``pfrac``
+      once ``tr > 1``, and earns ``deployed * price_return * lev``.  Profits
+      therefore never grow position size (no compounding above initial
+      equity) while losses shrink it.  With ``auto_scale_position_fraction``
+      and ``position_fraction == 1``, ``pfrac`` comes from ``POSITION_FRAC``.
+    * Funding ``dc``: every bar a position is open, long or short, pays
+      ``deployed * dc``, a constant rate (``daily_funding_rate``) on notional —
+      real perp funding varies in sign and size.  With
+      ``funding_leverage_scaling`` a ``1 + 0.02 * lev`` surcharge is added
+      (``scale_funding_for_leverage``).
+    * Borrow ``dc_short``: shorts also pay ``short_borrow_rate_annual``
+      per bar on notional (``borrow_rates_by_symbol`` is not used).
+    * Stop ``sl``: after the open fill, a position whose *leveraged* loss at
+      the bar's low (long) / high (short) exceeds ``sl`` — a price move of
+      about ``sl / lev`` — is closed.  The booked loss is
+      ``max(sl, loss at the bar's open) + sl_slip`` of deployed margin, so a
+      gap through the stop costs the gap, not just ``sl``.  Without
+      ``stop_loss_pct`` the stop is ``liquidation_threshold_pct``, which also
+      caps ``stop_loss_pct`` when ``lev > 1``; there is no other margin or
+      liquidation model.  Take-profit and trailing stops are not modelled.
+    * ``tr`` is floored at 0.01.
     """
     lev = config.leverage
-    base_slip_buy = config.slippage_bps_buy / 10000.0
-    base_slip_sell = config.slippage_bps_sell / 10000.0
-    slip = max(base_slip_buy, base_slip_sell) * math.sqrt(lev)
-    sb = 1.0 + slip
-    ss = 1.0 - slip
-    # Use maker/taker blended rate if available (crypto), else fallback to buy/sell
-    if hasattr(config, 'commission_pct_maker') and hasattr(config, 'maker_ratio'):
-        cm = config.maker_ratio * config.commission_pct_maker + (1.0 - config.maker_ratio) * config.commission_pct_taker
-    else:
-        cm = max(config.commission_pct_buy, config.commission_pct_sell)
+    sb = 1.0 + config.effective_slippage_bps("buy") / 10000.0
+    ss = 1.0 - config.effective_slippage_bps("sell") / 10000.0
+    cm = 0.5 * (config.effective_commission_pct_buy + config.effective_commission_pct_sell)
 
     bpd = getattr(config, "bars_per_day", 1.0)
     if config.funding_leverage_scaling:
-        dc = scale_funding_for_leverage(config.daily_funding_rate, lev, int(bpd))
+        dc = scale_funding_for_leverage(config.daily_funding_rate, lev, bpd)
     else:
-        dc = config.daily_funding_rate / max(bpd, 1)
+        dc = config.daily_funding_rate / bpd * lev if bpd > 0 else config.daily_funding_rate * lev
     bpy = getattr(config, "bars_per_year", 252.0)
-    dc_short = config.short_borrow_rate_annual / bpy if bpy > 0 else 0.0
+    dc_short = config.short_borrow_rate_annual / bpy * lev if bpy > 0 else 0.0
 
-    sl = config.stop_loss_pct if config.stop_loss_pct else 0.80
+    sl = config.stop_loss_pct if config.stop_loss_pct is not None else config.liquidation_threshold_pct
+    if lev > 1:
+        sl = min(sl, config.liquidation_threshold_pct)
     pfrac = config.position_fraction
     if config.auto_scale_position_fraction and pfrac == 1.0 and lev > 1:
         pfrac = POSITION_FRAC.get(int(lev), max(0.10, 1.0 / math.sqrt(lev)))
     sl_slip = config.stop_loss_slippage_pct
 
+    _warn_kernel_ignored_fields(config)
     return {
         "sb": sb, "ss": ss, "cm": cm, "lev": lev,
         "dc": dc, "dc_short": dc_short, "sl": sl, "pfrac": pfrac, "sl_slip": sl_slip,
         "bars_per_year": bpy,
     }
+
+
+def _warn_kernel_ignored_fields(config: BacktestConfig) -> None:
+    ignored = [
+        name for name, active in (
+            ("commission_fixed_buy/sell", config.commission_fixed_buy > 0 or config.commission_fixed_sell > 0),
+            ("slippage_fixed_buy/sell", config.slippage_fixed_buy > 0 or config.slippage_fixed_sell > 0),
+            ("take_profit_pct", bool(config.take_profit_pct)),
+            ("trailing_stop_pct", config.trailing_stop_pct is not None),
+            ("market_fill_mode='current_close'", config.market_fill_mode == "current_close"),
+            ("impact_bps_buy/sell_coeff", config.impact_bps_buy_coeff > 0 or config.impact_bps_sell_coeff > 0),
+            ("max_participation_rate", config.max_participation_rate < 1.0),
+            ("borrow_rates_by_symbol", bool(config.borrow_rates_by_symbol)),
+        ) if active
+    ]
+    if ignored:
+        warnings.warn(
+            f"Rust kernels ignore {', '.join(ignored)}; only the Python engines apply them",
+            stacklevel=3,
+        )

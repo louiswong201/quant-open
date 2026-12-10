@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from scipy import stats as sp_stats
 
+from ..analysis.performance import deflated_sharpe_probability
 from .config import BacktestConfig
 from .kernels import (
     DEFAULT_PARAM_GRIDS,
@@ -56,9 +57,7 @@ from .kernels import (
     _extract_needed_windows,
     _score,
     config_to_kernel_costs,
-    eval_kernel,
     eval_kernel_detailed,
-    eval_kernel_precomp,
     precompute_sparse_ema,
     precompute_sparse_ma,
     precompute_sparse_rolling_max,
@@ -95,103 +94,77 @@ DEFAULT_EMBARGO = 5
 
 # =====================================================================
 #  Monte Carlo / perturbation helpers
+#
+#  ``seed`` may be an int or a ``numpy.random.Generator``. The helpers never
+#  touch NumPy's global RNG, which concurrent robustness threads would
+#  otherwise reseed under each other.
 # =====================================================================
 
 def perturb_ohlc(close, open_, high, low, noise_std, seed):
     """Generate perturbed OHLC maintaining validity."""
-    n = len(close)
-    np.random.seed(seed)
-    c_p = np.empty(n, np.float64)
-    o_p = np.empty(n, np.float64)
-    h_p = np.empty(n, np.float64)
-    l_p = np.empty(n, np.float64)
-    for i in range(n):
-        nc = 1.0 + np.random.randn() * noise_std
-        no = 1.0 + np.random.randn() * noise_std
-        c_p[i] = close[i] * nc
-        o_p[i] = open_[i] * no
-        body_hi = max(c_p[i], o_p[i])
-        body_lo = min(c_p[i], o_p[i])
-        uw = max(0.0, high[i] - max(close[i], open_[i]))
-        lw = max(0.0, min(close[i], open_[i]) - low[i])
-        h_p[i] = body_hi + uw * (1.0 + np.random.randn() * noise_std * 0.5)
-        l_p[i] = body_lo - lw * (1.0 + np.random.randn() * noise_std * 0.5)
-        if h_p[i] < body_hi:
-            h_p[i] = body_hi
-        if l_p[i] > body_lo:
-            l_p[i] = body_lo
+    rng = np.random.default_rng(seed)
+    close, open_, high, low = (np.asarray(a, dtype=np.float64) for a in (close, open_, high, low))
+    z = rng.standard_normal((4, len(close)))
+    c_p = close * (1.0 + z[0] * noise_std)
+    o_p = open_ * (1.0 + z[1] * noise_std)
+    body_hi = np.maximum(c_p, o_p)
+    body_lo = np.minimum(c_p, o_p)
+    uw = np.maximum(0.0, high - np.maximum(close, open_))
+    lw = np.maximum(0.0, np.minimum(close, open_) - low)
+    h_p = np.maximum(body_hi + uw * (1.0 + z[2] * noise_std * 0.5), body_hi)
+    l_p = np.minimum(body_lo - lw * (1.0 + z[3] * noise_std * 0.5), body_lo)
     return c_p, o_p, h_p, l_p
 
 
 def shuffle_ohlc(close, open_, high, low, seed):
-    """Randomly reassign OHLC roles within each bar."""
-    n = len(close)
-    np.random.seed(seed)
-    c_p = np.empty(n, np.float64)
-    o_p = np.empty(n, np.float64)
-    h_p = np.empty(n, np.float64)
-    l_p = np.empty(n, np.float64)
-    for i in range(n):
-        vals = np.empty(4, np.float64)
-        vals[0] = open_[i]; vals[1] = high[i]; vals[2] = low[i]; vals[3] = close[i]
-        for j in range(3, 0, -1):
-            k = int(np.random.random() * (j + 1))
-            if k > j:
-                k = j
-            vals[j], vals[k] = vals[k], vals[j]
-        mx = vals[0]; mn = vals[0]
-        mx_i = 0; mn_i = 0
-        for j in range(1, 4):
-            if vals[j] > mx:
-                mx = vals[j]; mx_i = j
-            if vals[j] < mn:
-                mn = vals[j]; mn_i = j
-        h_p[i] = mx; l_p[i] = mn
-        rem = np.empty(2, np.float64); ri = 0
-        for j in range(4):
-            if j != mx_i and j != mn_i and ri < 2:
-                rem[ri] = vals[j]; ri += 1
-        if ri < 2:
-            rem[ri] = vals[3]
-        o_p[i] = rem[0]; c_p[i] = rem[1]
+    """Randomly reassign OHLC roles within each bar.
+
+    High and low must remain the bar's extremes, so the only freedom is the
+    order of the two inner prices: each bar's open and close are swapped with
+    probability 1/2 and high/low are kept. A swapped bar closes where it
+    opened, i.e. its move is delayed to the next bar.
+    """
+    rng = np.random.default_rng(seed)
+    close, open_, high, low = (np.asarray(a, dtype=np.float64) for a in (close, open_, high, low))
+    swap = rng.random(len(close)) < 0.5
+    c_p = np.where(swap, open_, close)
+    o_p = np.where(swap, close, open_)
+    h_p = np.maximum(np.maximum(open_, close), np.maximum(high, low))
+    l_p = np.minimum(np.minimum(open_, close), np.minimum(high, low))
     return c_p, o_p, h_p, l_p
 
 
 def block_bootstrap_ohlc(close, open_, high, low, block_size, seed):
-    """Block bootstrap: resample contiguous blocks of bars with replacement."""
+    """Block bootstrap: resample contiguous blocks of bars with replacement.
+
+    Every block is rescaled to continue from the previous block's last close
+    with its own first bar-to-bar return (the bar's open stands in for the
+    previous close of bar 0), so block joins add no artificial price jumps.
+    The series starts from ``open_[0]``.
+    """
+    rng = np.random.default_rng(seed)
+    close, open_, high, low = (np.asarray(a, dtype=np.float64) for a in (close, open_, high, low))
     n = len(close)
-    np.random.seed(seed)
+    block_size = max(1, int(block_size))
     n_blocks = (n + block_size - 1) // block_size
-    max_start = n - block_size
-    if max_start < 0:
-        max_start = 0
+    max_start = max(n - block_size, 0)
     c_p = np.empty(n, np.float64)
     o_p = np.empty(n, np.float64)
     h_p = np.empty(n, np.float64)
     l_p = np.empty(n, np.float64)
     idx = 0
-    scale = 1.0
-    last_c = close[0]
-    for _ in range(n_blocks):
-        start = int(np.random.random() * (max_start + 1))
-        if start > max_start:
-            start = max_start
-        if start > 0:
-            scale = last_c / close[start - 1] if close[start - 1] > 0 else 1.0
-        else:
-            scale = 1.0
-        for j in range(block_size):
-            if idx >= n:
-                break
-            si = start + j
-            if si >= n:
-                si = n - 1
-            c_p[idx] = close[si] * scale
-            o_p[idx] = open_[si] * scale
-            h_p[idx] = high[si] * scale
-            l_p[idx] = low[si] * scale
-            last_c = c_p[idx]
-            idx += 1
+    last_c = open_[0] if n else 1.0
+    for start in rng.integers(0, max_start + 1, size=n_blocks):
+        k = min(block_size, n - idx)
+        src = np.minimum(np.arange(start, start + k), n - 1)
+        prev = close[start - 1] if start > 0 else open_[start]
+        scale = last_c / prev if prev > 0 else 1.0
+        c_p[idx:idx + k] = close[src] * scale
+        o_p[idx:idx + k] = open_[src] * scale
+        h_p[idx:idx + k] = high[src] * scale
+        l_p[idx:idx + k] = low[src] * scale
+        last_c = c_p[idx + k - 1]
+        idx += k
     return c_p, o_p, h_p, l_p
 
 
@@ -200,38 +173,62 @@ def block_bootstrap_ohlc(close, open_, high, low, block_size, seed):
 # =====================================================================
 
 def deflated_sharpe(sharpe_obs: float, n_trials: int, n_bars: int,
-                    skew: float = 0.0, kurtosis: float = 3.0) -> float:
-    if n_bars < 3 or n_trials < 1:
-        return 0.0
-    e_max_sr = ((1.0 - 0.5772) * (2.0 * math.log(n_trials)) ** 0.5
-                + 0.5772 * (2.0 * math.log(n_trials)) ** -0.5)
-    # Lo (2002): SE[SR] = sqrt((1 - skew*SR + excess_kurt/4*SR^2) / (n-1))
-    # kurtosis param is RAW kurtosis (normal=3.0), convert to excess: kurt - 3.0
-    excess_kurt = kurtosis - 3.0
-    se_sr = ((1.0 - skew * sharpe_obs
-              + excess_kurt / 4.0 * sharpe_obs ** 2)
-             / max(1.0, n_bars - 1.0)) ** 0.5
-    if se_sr < 1e-12:
-        return 1.0 if sharpe_obs > e_max_sr else 0.0
-    z = (sharpe_obs - e_max_sr) / se_sr
-    return float(sp_stats.norm.cdf(z))
+                    skew: float = 0.0, kurtosis: float = 3.0, *,
+                    bars_per_year: float = 252.0,
+                    sr_variance: Optional[float] = None) -> float:
+    """Deflated Sharpe Ratio of an annualised Sharpe — a probability, higher is better.
+
+    ``sharpe_obs`` is annualised with ``bars_per_year`` and estimated from
+    ``n_bars`` returns with the given skewness and raw kurtosis.
+    ``sr_variance`` is the variance of the annualised Sharpes of the
+    ``n_trials`` candidates the strategy was selected from; see
+    :func:`quant_framework.analysis.performance.deflated_sharpe_probability`.
+    """
+    return deflated_sharpe_probability(
+        sharpe_obs, n_bars, n_trials, sr_variance, skew, kurtosis, bars_per_year,
+    )
+
+
+def _bar_returns(equity: np.ndarray) -> np.ndarray:
+    eq = np.asarray(equity, dtype=np.float64)
+    return np.diff(eq) / np.maximum(eq[:-1], 1e-10)
+
+
+def _sharpe_moments(bar_ret: np.ndarray, bars_per_year: float) -> Tuple[float, float, float]:
+    """``(annualised Sharpe, skewness, raw kurtosis)`` of per-bar returns."""
+    if len(bar_ret) < 3:
+        return 0.0, 0.0, 3.0
+    sigma = float(np.std(bar_ret, ddof=1))
+    if sigma <= 1e-10:
+        return 0.0, 0.0, 3.0
+    sharpe = float(np.mean(bar_ret)) / sigma * math.sqrt(bars_per_year)
+    return (sharpe, float(sp_stats.skew(bar_ret)),
+            float(sp_stats.kurtosis(bar_ret, fisher=False)))
 
 
 def robust_score(ret_pct: float, dd_pct: float, n_trades: int,
-                 n_bars: int, n_trials: int = 50640,
+                 n_bars: int, n_trials: int = 1,
                  bars_per_year: float = 252.0,
                  equity: Optional[np.ndarray] = None,
+                 *,
+                 sr_variance: Optional[float] = None,
                  ) -> Tuple[float, float, float, float]:
-    """Returns (score, ann_ret, sharpe, dsr_pvalue).
+    """Returns (score, ann_ret, sharpe, dsr_p).
 
     When *equity* is provided, computes a TRUE equity-curve-based Sharpe
     ratio: mean(bar_returns) / std(bar_returns, ddof=1) * sqrt(bars_per_year).
     Otherwise falls back to a conservative proxy.
 
     ann_ret is always CAGR (compound annual growth rate), not simple division.
+
+    ``dsr_p`` is the Deflated Sharpe Ratio as a probability (higher is
+    better): the chance that the true Sharpe beats the best of ``n_trials``
+    unskilled candidates whose annualised Sharpes vary by ``sr_variance``
+    (see :func:`deflated_sharpe`). It is 0.0 when the score is rejected for
+    too few trades or bars.
     """
     if n_trades < 3 or n_bars < 30:
-        return -1e18, 0.0, 0.0, 1.0
+        return -1e18, 0.0, 0.0, 0.0
     years = max(0.1, n_bars / bars_per_year)
 
     # --- CAGR instead of simple division ---
@@ -242,14 +239,11 @@ def robust_score(ret_pct: float, dd_pct: float, n_trades: int,
         ann_ret = -100.0  # total wipeout
 
     # --- Real Sharpe from equity curve when available ---
+    skew, kurt, n_obs = 0.0, 3.0, n_bars
     if equity is not None and len(equity) > 30:
-        bar_ret = np.diff(equity) / np.maximum(equity[:-1], 1e-10)
-        mu = np.mean(bar_ret)
-        sigma = np.std(bar_ret, ddof=1)
-        if sigma > 1e-10:
-            sharpe = mu / sigma * math.sqrt(bars_per_year)
-        else:
-            sharpe = 0.0
+        bar_ret = _bar_returns(equity)
+        sharpe, skew, kurt = _sharpe_moments(bar_ret, bars_per_year)
+        n_obs = len(bar_ret)
     else:
         # Conservative proxy fallback (CPCV path where equity is not available).
         # Cap Sharpe at 10.0 — anything higher is almost certainly an artefact.
@@ -257,15 +251,37 @@ def robust_score(ret_pct: float, dd_pct: float, n_trades: int,
         sharpe = ann_ret / max(1.0, est_vol)
         sharpe = min(sharpe, 10.0)  # hard cap: no fund in history exceeds ~7
 
-    dsr_p = deflated_sharpe(sharpe, n_trials, n_bars)
+    dsr_p = deflated_sharpe(sharpe, n_trials, n_obs, skew, kurt,
+                            bars_per_year=bars_per_year, sr_variance=sr_variance)
     trade_factor = min(1.0, math.sqrt(n_trades / 30.0))
     dsr_bonus = 1.0 + max(0.0, dsr_p - 0.5) * 2.0
     score = sharpe * trade_factor * dsr_bonus
     return score, ann_ret, sharpe, dsr_p
 
 
-def stitched_oos_metrics(window_rets, window_dds, window_trades):
-    """Aggregate per-window OOS metrics via multiplicative compounding."""
+def _max_drawdown_pct(equity: np.ndarray) -> float:
+    eq = np.asarray(equity, dtype=np.float64)
+    if len(eq) < 2:
+        return 0.0
+    return float(np.max(1.0 - eq / np.maximum.accumulate(eq))) * 100.0
+
+
+def stitched_oos_metrics(window_rets, window_dds, window_trades, equity_segments=None):
+    """Aggregate per-window OOS metrics via multiplicative compounding.
+
+    With ``equity_segments`` (one curve per window, as accepted by
+    :func:`stitch_equity_curves`) return and drawdown are measured on the
+    stitched curve. From per-window summaries alone the drawdown is only
+    approximate: a window's intra-window peak above its final equity is
+    unknown, so a drawdown that starts inside one window and continues into
+    the next can be understated.
+    """
+    if equity_segments is not None:
+        stitched = stitch_equity_curves(equity_segments)
+        if stitched is not None:
+            nt = int(sum(int(t) for t in window_trades))
+            return ((stitched[-1] / stitched[0] - 1.0) * 100.0,
+                    min(_max_drawdown_pct(stitched), 100.0), nt)
     eq = 1.0; pk = 1.0; mdd = 0.0; nt = 0
     n = min(len(window_rets), len(window_dds), len(window_trades))
     for i in range(n):
@@ -298,8 +314,10 @@ def stitched_oos_metrics(window_rets, window_dds, window_trades):
 def stitch_equity_curves(eq_segments: List[np.ndarray]) -> Optional[np.ndarray]:
     """Stitch per-window equity segments into a single continuous curve.
 
-    Each segment starts at 1.0. We chain them so that each segment's
-    returns are applied to the ending equity of the previous segment.
+    Each segment's first point is its base equity (1.0 before any trading).
+    We chain them so that each segment's returns are applied to the ending
+    equity of the previous segment; later segments drop their base point, so
+    the junctions add no artificial zero returns.
     Returns the concatenated equity array suitable for real Sharpe calculation.
     """
     if not eq_segments:
@@ -311,7 +329,7 @@ def stitch_equity_curves(eq_segments: List[np.ndarray]) -> Optional[np.ndarray]:
             continue
         # Normalise: segment starts at scale, apply segment's relative returns
         normed = seg / max(seg[0], 1e-10) * scale
-        parts.append(normed)
+        parts.append(normed[1:] if parts else normed)
         scale = normed[-1]  # next segment starts where this one ended
     if not parts:
         return None
@@ -341,22 +359,114 @@ class RobustScanResult:
 #  Main entry point
 # =====================================================================
 
-def _robustness_one_path(kind, idx, sn, bp, c_oos, o_oos, h_oos, l_oos,
-                         sb, ss, cm, lev, dc, sl, pfrac, sl_slip,
-                         mc_noise_std, bootstrap_block):
-    """Evaluate a single robustness perturbation path (MC / Shuffle / Bootstrap)."""
-    if kind == "mc":
-        cp, op, hp, lp = perturb_ohlc(c_oos, o_oos, h_oos, l_oos, mc_noise_std, 42000 + idx)
-    elif kind == "shuffle":
-        cp, op, hp, lp = shuffle_ohlc(c_oos, o_oos, h_oos, l_oos, 50000 + idx)
+# A strategy whose equity fell below this before a window is evaluated on the
+# window from a cold start: the kernel's 1 % equity floor would otherwise cap
+# the losses it can show inside the window.
+_WARM_BASE_FLOOR = 0.1
+
+
+def _kernel_kwargs(costs: Dict[str, Any]) -> Dict[str, float]:
+    keys = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
+    return {k: costs.get(k, 0.0) for k in keys}
+
+
+def _fresh_account_equity(eq, pos, c, o, start, kernel_kw):
+    """Re-express a running strategy's equity from bar ``start`` as a fresh 1.0 account.
+
+    Kernels size positions as ``pfrac * min(realised equity, 1)`` of the
+    initial capital (``deploy`` in rust/src/kernels/helpers.rs), so P&L
+    accumulated before the window would otherwise scale the window's
+    returns. Every position episode's equity increments are rescaled to the
+    size a fresh account would have used; a position carried into the window
+    is valued as if opened at the previous close (long P&L is linear in the
+    price and short P&L in its inverse, hence the two scale factors). Returns
+    the curve for bars ``start - 1 .. len(eq) - 1``, starting at 1.0.
+    """
+    p = pos[start - 1:]
+    inc = np.diff(eq[start - 1:])
+    seg = np.ones(len(p))
+    scale = 1.0
+    if p[0] != 0:
+        a = start - 1
+        while a > 1 and pos[a - 1] == p[0]:
+            a -= 1
+        cm, prev_close = kernel_kw["cm"], c[start - 1]
+        if p[0] > 0:
+            ep = o[a] * kernel_kw["sb"]
+            pnl = (prev_close * kernel_kw["ss"] * (1 - cm) / (ep * (1 + cm)) - 1) * kernel_kw["lev"]
+        else:
+            ep = o[a] * kernel_kw["ss"]
+            pnl = (ep * (1 - cm) / (prev_close * kernel_kw["sb"] * (1 + cm)) - 1) * kernel_kw["lev"]
+        # Invert eq = realised + pfrac * min(realised, 1) * pnl: funding paid
+        # while the position was open has shrunk its size since entry.
+        unit_pnl = kernel_kw["pfrac"] * max(pnl, -kernel_kw["sl"])
+        realised = eq[start - 1] / (1.0 + unit_pnl)
+        if realised > 1.0:
+            realised = eq[start - 1] - unit_pnl
+        size = max(min(realised, 1.0), 1e-12)
+        scale = ep / (size * prev_close) if p[0] > 0 else prev_close / (size * ep)
+    entries = np.flatnonzero((p[1:] != 0) & (p[1:] != p[:-1])) + 1
+    edges = [1, *entries.tolist(), len(p)]
+    for j in range(len(edges) - 1):
+        lo, hi = edges[j], edges[j + 1]
+        if j > 0:
+            scale = min(seg[lo - 1], 1.0) / max(min(eq[start - 2 + lo], 1.0), 1e-12)
+        seg[lo:hi] = seg[lo - 1] + scale * np.cumsum(inc[lo - 1:hi - 1])
+    return np.maximum(seg, 0.01)
+
+
+def _window_segment(sn, params, c, o, h, l, start, end, kernel_kw):
+    """Evaluate bars ``[start, end)`` of a strategy that has run since bar 0.
+
+    Indicators and any open position are carried in from all preceding bars
+    (no look-ahead: only bars before ``end`` are passed to the kernel), but
+    only the window's own bars count: returns ``(ret_pct, dd_pct, n_trades,
+    equity)`` where ``equity`` is the window's curve as a fresh 1.0 account
+    (see :func:`_fresh_account_equity`), starting on the bar before the
+    window. A position still open at ``end`` is closed there and counted as
+    a trade.
+    """
+    if end - start < 2:
+        return 0.0, 0.0, 0, np.ones(2)
+    _, _, _, eq, _, pos = eval_kernel_detailed(
+        sn, params, c[:end], o[:end], h[:end], l[:end], **kernel_kw)
+    if start > 0 and eq[start - 1] >= _WARM_BASE_FLOOR:
+        seg = _fresh_account_equity(eq, pos, c, o, start, kernel_kw)
+        pos = pos[start - 1:]
     else:
-        cp, op, hp, lp = block_bootstrap_ohlc(c_oos, o_oos, h_oos, l_oos, bootstrap_block, 60000 + idx)
-    ret, _, _ = eval_kernel(sn, bp, cp, op, hp, lp, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-    return kind, ret
+        if start > 0:
+            _, _, _, eq, _, pos = eval_kernel_detailed(
+                sn, params, c[start:end], o[start:end], h[start:end], l[start:end], **kernel_kw)
+        seg = np.asarray(eq, dtype=np.float64)
+    closes = int(np.count_nonzero((pos[:-1] != 0) & (pos[1:] != pos[:-1])))
+    n_trades = closes + int(pos[-1] != 0)
+    return (float(seg[-1]) - 1.0) * 100.0, _max_drawdown_pct(seg), n_trades, seg
 
 
-def _batch_robustness(sn, bp, c_oos, o_oos, h_oos, l_oos,
-                      sb, ss, cm, lev, dc, sl, pfrac, sl_slip,
+def _robustness_one_path(kind, seed, sn, bp, c, o, h, l, blocks, kernel_kw,
+                         mc_noise_std, bootstrap_block):
+    """Return (%) of ``bp`` over ``blocks`` after perturbing the bars inside them.
+
+    ``blocks`` are half-open bar ranges evaluated with :func:`_window_segment`;
+    the bars before each block stay intact and only warm up the strategy.
+    Block returns are compounded.
+    """
+    rng = np.random.default_rng(seed)
+    growth = 1.0
+    for s, e in blocks:
+        if kind == "mc":
+            pert = perturb_ohlc(c[s:e], o[s:e], h[s:e], l[s:e], mc_noise_std, rng)
+        elif kind == "shuffle":
+            pert = shuffle_ohlc(c[s:e], o[s:e], h[s:e], l[s:e], rng)
+        else:
+            pert = block_bootstrap_ohlc(c[s:e], o[s:e], h[s:e], l[s:e], bootstrap_block, rng)
+        cw, ow, hw, lw = (np.concatenate((x[:s], p)) for x, p in zip((c, o, h, l), pert))
+        r, _, _, _ = _window_segment(sn, bp, cw, ow, hw, lw, s, len(cw), kernel_kw)
+        growth *= 1.0 + r / 100.0
+    return (growth - 1.0) * 100.0
+
+
+def _batch_robustness(sn, bp, c, o, h, l, blocks, kernel_kw,
                       n_mc, n_shuffle, n_bootstrap,
                       mc_noise_std, bootstrap_block):
     """Run ALL robustness paths for one strategy in a single thread.
@@ -364,22 +474,12 @@ def _batch_robustness(sn, bp, c_oos, o_oos, h_oos, l_oos,
     Reduces ThreadPoolExecutor scheduling overhead from ~70 granular tasks
     per strategy to 1 batched task.  Returns (mc_rets, shuf_rets, boot_rets).
     """
-    mc_rets = []
-    for i in range(n_mc):
-        cp, op, hp, lp = perturb_ohlc(c_oos, o_oos, h_oos, l_oos, mc_noise_std, 42000 + i)
-        r, _, _ = eval_kernel(sn, bp, cp, op, hp, lp, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        mc_rets.append(r)
-    shuf_rets = []
-    for i in range(n_shuffle):
-        cp, op, hp, lp = shuffle_ohlc(c_oos, o_oos, h_oos, l_oos, 50000 + i)
-        r, _, _ = eval_kernel(sn, bp, cp, op, hp, lp, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        shuf_rets.append(r)
-    boot_rets = []
-    for i in range(n_bootstrap):
-        cp, op, hp, lp = block_bootstrap_ohlc(c_oos, o_oos, h_oos, l_oos, bootstrap_block, 60000 + i)
-        r, _, _ = eval_kernel(sn, bp, cp, op, hp, lp, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        boot_rets.append(r)
-    return mc_rets, shuf_rets, boot_rets
+    def run(kind, seed0, n_paths):
+        return [_robustness_one_path(kind, seed0 + i, sn, bp, c, o, h, l, blocks, kernel_kw,
+                                     mc_noise_std, bootstrap_block)
+                for i in range(n_paths)]
+    return (run("mc", 42000, n_mc), run("shuffle", 50000, n_shuffle),
+            run("bootstrap", 60000, n_bootstrap))
 
 
 def _process_one_symbol(
@@ -405,11 +505,7 @@ def _process_one_symbol(
     Returns ``(sym_results, total_combos)``."""
     c, o, h, l = D["c"], D["o"], D["h"], D["l"]
     n = len(c)
-
-    sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-    lev, dc = costs["lev"], costs["dc"]
-    dc_short = costs.get("dc_short", 0.0)
-    sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
+    kernel_kw = _kernel_kwargs(costs)
 
     grids = param_grids if param_grids is not None else DEFAULT_PARAM_GRIDS
 
@@ -439,6 +535,8 @@ def _process_one_symbol(
     oos_eq_segments: Dict[str, list] = {sn: [] for sn in strat_names}  # equity curve segments
 
     total_combos = 0
+    oos_total_bars = 0
+    last_test = (0, 0)
     n_windows = len(windows)
     for wi, (tr_pct, va_pct, te_pct) in enumerate(windows):
         tr_end = int(n * tr_pct)
@@ -449,13 +547,11 @@ def _process_one_symbol(
             va_end = te_end
         if va_start >= va_end:
             va_start = va_end
+        oos_total_bars += te_end - va_end
+        last_test = (va_end, te_end)
 
         c_tr, o_tr = c[:tr_end], o[:tr_end]
         h_tr, l_tr = h[:tr_end], l[:tr_end]
-        c_va, o_va = c[va_start:va_end], o[va_start:va_end]
-        h_va, l_va = h[va_start:va_end], l[va_start:va_end]
-        c_te, o_te = c[va_end:te_end], o[va_end:te_end]
-        h_te, l_te = h[va_end:te_end], l[va_end:te_end]
 
         train_results = scan_all_kernels(
             c_tr, o_tr, h_tr, l_tr, config,
@@ -473,28 +569,19 @@ def _process_one_symbol(
             **scan_kwargs,
         )
 
-        mas_va = full_mas[:, va_start:va_end] if full_mas is not None else None
-        emas_va = full_emas[:, va_start:va_end] if full_emas is not None else None
-        rsis_va = full_rsis[:, va_start:va_end] if full_rsis is not None else None
-        mas_te = full_mas[:, va_end:te_end] if full_mas is not None else None
-        emas_te = full_emas[:, va_end:te_end] if full_emas is not None else None
-        rsis_te = full_rsis[:, va_end:te_end] if full_rsis is not None else None
-
         for sn in strat_names:
             if sn not in train_results:
                 continue
             res = train_results[sn]
             total_combos += res["cnt"]
 
-            va_r, va_d, va_nt = eval_kernel_precomp(
-                sn, res["params"], c_va, o_va, h_va, l_va,
-                mas=mas_va, emas=emas_va, rsis=rsis_va,
-                sb=sb, ss=ss, cm=cm, lev=lev, dc=dc, dc_short=dc_short, sl=sl, pfrac=pfrac, sl_slip=sl_slip)
-
-            # Use eval_kernel_detailed for test window to get equity curve
-            te_r, te_d, te_nt, te_eq, _, _ = eval_kernel_detailed(
-                sn, res["params"], c_te, o_te, h_te, l_te,
-                sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)
+            # Validation and test windows see the strategy as if it had run
+            # since the first bar (warm indicators, open positions carried
+            # in); only in-window bars count towards their metrics.
+            va_r, _, _, _ = _window_segment(
+                sn, res["params"], c, o, h, l, va_start, va_end, kernel_kw)
+            te_r, te_d, te_nt, te_eq = _window_segment(
+                sn, res["params"], c, o, h, l, va_end, te_end, kernel_kw)
 
             tr_r = res["ret"]
             if tr_r > 20.0 and va_r < -tr_r * 0.5:
@@ -513,25 +600,21 @@ def _process_one_symbol(
     # --- Assemble per-strategy metrics ---
     sym_results: Dict[str, Any] = {}
 
-    last_te_start = int(n * windows[-1][1])
-    c_oos = c[last_te_start:]
-    o_oos = o[last_te_start:]
-    h_oos = h[last_te_start:]
-    l_oos = l[last_te_start:]
-
-    oos_total_bars = sum(
-        int(n * te) - int(n * va) for _tr, va, te in windows
-    )
+    bpy = costs.get("bars_per_year", 252.0)
+    evaluated = [sn for sn in strat_names if oos_ret_vals[sn]]
+    stitched_eqs = {sn: stitch_equity_curves(oos_eq_segments[sn]) for sn in evaluated}
+    # DSR trials: the strategies competing on this symbol and the spread of their OOS Sharpes.
+    trial_sharpes = [_sharpe_moments(_bar_returns(eq), bpy)[0]
+                     for eq in stitched_eqs.values() if eq is not None and len(eq) > 30]
+    sr_variance = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else None
 
     wf_scores: Dict[str, float] = {}
-    for sn in strat_names:
-        if not oos_ret_vals[sn]:
-            continue
-        r, d, nt = stitched_oos_metrics(oos_ret_vals[sn], oos_dd_vals[sn], oos_nt_vals[sn])
-        bpy = costs.get("bars_per_year", 252.0)
-        stitched_eq = stitch_equity_curves(oos_eq_segments[sn])
+    for sn in evaluated:
+        r, d, nt = stitched_oos_metrics(oos_ret_vals[sn], oos_dd_vals[sn], oos_nt_vals[sn],
+                                        equity_segments=oos_eq_segments[sn])
         sc, ann_r, shrp, dsr_p = robust_score(
-            r, d, nt, oos_total_bars, bars_per_year=bpy, equity=stitched_eq)
+            r, d, nt, oos_total_bars, n_trials=len(evaluated), bars_per_year=bpy,
+            equity=stitched_eqs[sn], sr_variance=sr_variance)
         wf_scores[sn] = sc
         sym_results[sn] = {
             "params": best_params_last[sn],
@@ -551,7 +634,7 @@ def _process_one_symbol(
     rob_strats = []
     for sn in strat_names:
         bp = best_params_last.get(sn)
-        if bp is None or len(c_oos) <= 30:
+        if bp is None or last_test[1] - last_test[0] <= 30:
             continue
         if wf_scores.get(sn, -1e18) < score_threshold:
             continue
@@ -566,9 +649,7 @@ def _process_one_symbol(
             futures = {}
             for sn, bp in rob_strats:
                 fut = pool.submit(
-                    _batch_robustness, sn, bp,
-                    c_oos, o_oos, h_oos, l_oos,
-                    sb, ss, cm, lev, dc, sl, pfrac, sl_slip,
+                    _batch_robustness, sn, bp, c, o, h, l, [last_test], kernel_kw,
                     n_mc_paths, n_shuffle_paths, n_bootstrap_paths,
                     mc_noise_std, bootstrap_block,
                 )
@@ -587,7 +668,7 @@ def _process_one_symbol(
             shuf = shuf_all.get(sn, [])
             boot = boot_all.get(sn, [])
             sym_results[sn]["mc_mean"] = float(np.mean(mc)) if mc else 0.0
-            sym_results[sn]["mc_std"] = float(np.std(mc, ddof=1)) if mc else 0.0
+            sym_results[sn]["mc_std"] = float(np.std(mc, ddof=1)) if len(mc) > 1 else 0.0
             sym_results[sn]["mc_pct_positive"] = sum(1 for x in mc if x > 0) / max(1, len(mc))
             sym_results[sn]["shuffle_mean"] = float(np.mean(shuf)) if shuf else 0.0
             sym_results[sn]["bootstrap_mean"] = float(np.mean(boot)) if boot else 0.0
@@ -820,19 +901,35 @@ class CPCVResult:
         return out
 
 
-def _concat_ranges(arr: np.ndarray, ranges: List[Tuple[int, int]]) -> np.ndarray:
-    """Concatenate slices of *arr* specified by half-open ranges.
+def _merge_ranges(ranges: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Merge adjacent half-open ranges into contiguous blocks."""
+    merged: List[Tuple[int, int]] = []
+    for s, e in sorted(ranges):
+        if merged and merged[-1][1] == s:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    return merged
 
-    Optimised: returns a zero-copy slice when the ranges form a single
-    contiguous region, avoiding an ``np.concatenate`` allocation.
+
+def _concat_ohlc_continuous(c, o, h, l, ranges: List[Tuple[int, int]]):
+    """Concatenate OHLC ranges without price jumps at the junctions.
+
+    Each later range is rescaled so that its first bar moves from the
+    previous range's last close by its own one-bar return (``c[s] / c[s-1]``)
+    instead of by the cumulative return of the bars removed in between,
+    which would hand the held-out period's move to the optimiser.
     """
-    if not ranges:
-        return np.empty(0, dtype=np.float64)
-    if len(ranges) == 1:
-        return arr[ranges[0][0]:ranges[0][1]]
-    if all(ranges[i][1] == ranges[i + 1][0] for i in range(len(ranges) - 1)):
-        return arr[ranges[0][0]:ranges[-1][1]]
-    return np.concatenate([arr[s:e] for s, e in ranges])
+    ranges = _merge_ranges(ranges)
+    parts: List[Tuple[np.ndarray, ...]] = []
+    last_close = None
+    for s, e in ranges:
+        scale = 1.0 if last_close is None or s == 0 else last_close / c[s - 1]
+        parts.append(tuple(x[s:e] * scale for x in (c, o, h, l)))
+        last_close = parts[-1][0][-1]
+    if not parts:
+        return tuple(np.empty(0, dtype=np.float64) for _ in range(4))
+    return tuple(np.ascontiguousarray(np.concatenate(cols)) for cols in zip(*parts))
 
 
 def run_cpcv_scan(
@@ -855,6 +952,23 @@ def run_cpcv_scan(
     n_test_groups) splits.  Per-strategy OOS returns are averaged over
     all splits, giving a far more reliable performance estimate.
 
+    Training ranges are joined without price jumps at the junctions (see
+    :func:`_concat_ohlc_continuous`). Each contiguous test block is
+    evaluated separately as a window of the strategy running on all bars
+    before it (:func:`_window_segment`), and a split's blocks are
+    compounded. Per strategy:
+
+    * ``oos_ret_mean`` / ``oos_ret_std`` / ``oos_dd_mean``: mean and std of
+      the split OOS returns (%) and mean split drawdown (%), measured on the
+      split's test bars only.
+    * ``ann_ret``: ``oos_ret_mean`` annualised over the mean split test
+      length (not the full history).
+    * ``sharpe``: annualised Sharpe of the pooled per-bar test returns of
+      all splits; ``dsr_p`` deflates it over the strategies scanned, with
+      the number of distinct test bars as the sample length.
+    * ``oos_trades_total``: trades summed over splits (each bar is a test
+      bar in ``C(n_groups - 1, n_test_groups - 1)`` splits).
+
     Args:
         symbols:        Symbol keys present in *data*.
         data:           ``{sym: {"c": np.ndarray, "o": ..., "h": ..., "l": ...}}``.
@@ -875,10 +989,8 @@ def run_cpcv_scan(
 
     strat_names = strategies or KERNEL_NAMES
     costs = config_to_kernel_costs(config)
-    sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-    lev, dc = costs["lev"], costs["dc"]
-    dc_short = costs.get("dc_short", 0.0)
-    sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
+    kernel_kw = _kernel_kwargs(costs)
+    bpy = costs.get("bars_per_year", 252.0)
 
     _tc = optimal_thread_config()
     rob_workers = n_robustness_threads or _tc["robustness_workers"]
@@ -913,15 +1025,15 @@ def run_cpcv_scan(
         oos_rets: Dict[str, List[float]] = {sn: [] for sn in strat_names}
         oos_dds: Dict[str, List[float]] = {sn: [] for sn in strat_names}
         oos_nts: Dict[str, List[int]] = {sn: [] for sn in strat_names}
+        oos_bar_rets: Dict[str, List[np.ndarray]] = {sn: [] for sn in strat_names}
         best_params_all: Dict[str, Any] = {sn: None for sn in strat_names}
-        mc_tasks_deferred: List[Tuple[str, Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = []
+        mc_tasks_deferred: List[Tuple[str, Any, List[Tuple[int, int]], int]] = []
+        test_bar_mask = np.zeros(n, dtype=bool)
+        split_test_bars: List[int] = []
 
         for si, (train_ranges, test_ranges) in enumerate(splits):
             logger.info("  [%s] CPCV split %d/%d", sym, si + 1, len(splits))
-            c_tr = _concat_ranges(c, train_ranges)
-            o_tr = _concat_ranges(o, train_ranges)
-            h_tr = _concat_ranges(h, train_ranges)
-            l_tr = _concat_ranges(l, train_ranges)
+            c_tr, o_tr, h_tr, l_tr = _concat_ohlc_continuous(c, o, h, l, train_ranges)
 
             if len(c_tr) < 60:
                 continue
@@ -930,13 +1042,13 @@ def run_cpcv_scan(
                 c_tr, o_tr, h_tr, l_tr, config, **scan_kwargs,
             )
 
-            c_te = _concat_ranges(c, test_ranges)
-            o_te = _concat_ranges(o, test_ranges)
-            h_te = _concat_ranges(h, test_ranges)
-            l_te = _concat_ranges(l, test_ranges)
-
-            if len(c_te) < 30:
+            blocks = _merge_ranges(test_ranges)
+            n_test = sum(e - s for s, e in blocks)
+            if n_test < 30:
                 continue
+            split_test_bars.append(n_test)
+            for s, e in blocks:
+                test_bar_mask[s:e] = True
 
             for sn in strat_names:
                 if sn not in train_results:
@@ -948,16 +1060,19 @@ def run_cpcv_scan(
                     continue
                 best_params_all[sn] = bp
 
-                te_r, te_d, te_nt = eval_kernel(
-                    sn, bp, c_te, o_te, h_te, l_te,
-                    sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
-                )
-                oos_rets[sn].append(te_r)
-                oos_dds[sn].append(te_d)
+                segs, te_nt = [], 0
+                for s, e in blocks:
+                    _, _, nt, seg = _window_segment(sn, bp, c, o, h, l, s, e, kernel_kw)
+                    segs.append(seg)
+                    te_nt += nt
+                split_eq = stitch_equity_curves(segs)
+                oos_rets[sn].append((split_eq[-1] / split_eq[0] - 1.0) * 100.0)
+                oos_dds[sn].append(_max_drawdown_pct(split_eq))
                 oos_nts[sn].append(te_nt)
+                oos_bar_rets[sn].append(_bar_returns(split_eq))
 
                 if n_mc_paths > 0:
-                    mc_tasks_deferred.append((sn, bp, c_te, o_te, h_te, l_te, si))
+                    mc_tasks_deferred.append((sn, bp, blocks, si))
 
         # --- Batch MC checks across all splits with ThreadPoolExecutor ---
         mc_rets_all: Dict[str, List[float]] = {sn: [] for sn in strat_names}
@@ -966,31 +1081,40 @@ def run_cpcv_scan(
                         sym, len(mc_tasks_deferred) * n_mc_paths, rob_workers)
             with ThreadPoolExecutor(max_workers=rob_workers) as pool:
                 futures = []
-                for sn, bp, c_te, o_te, h_te, l_te, si in mc_tasks_deferred:
+                for sn, bp, blocks, si in mc_tasks_deferred:
                     for mi in range(n_mc_paths):
                         fut = pool.submit(
-                            _robustness_one_path, "mc", si * 1000 + mi, sn, bp,
-                            c_te, o_te, h_te, l_te,
-                            sb, ss, cm, lev, dc, sl, pfrac, sl_slip,
-                            mc_noise_std, 20,
+                            _robustness_one_path, "mc", 42000 + si * 1000 + mi, sn, bp,
+                            c, o, h, l, blocks, kernel_kw, mc_noise_std, 20,
                         )
                         futures.append((fut, sn))
                 for fut, sn in futures:
-                    _, ret = fut.result()
-                    mc_rets_all[sn].append(ret)
+                    mc_rets_all[sn].append(fut.result())
+
+        evaluated = [sn for sn in strat_names if oos_rets[sn]]
+        pooled = {sn: np.concatenate(oos_bar_rets[sn]) for sn in evaluated}
+        moments = {sn: _sharpe_moments(pooled[sn], bpy) for sn in evaluated}
+        # DSR trials: the strategies competing on this symbol and the spread of their OOS Sharpes.
+        trial_sharpes = [m[0] for m in moments.values()]
+        sr_variance = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else None
+        n_distinct_test_bars = int(test_bar_mask.sum())
+        test_years = max(0.1, float(np.mean(split_test_bars)) / bpy) if split_test_bars else 0.1
 
         sym_results: Dict[str, Any] = {}
-        for sn in strat_names:
-            if not oos_rets[sn]:
-                continue
+        for sn in evaluated:
             avg_ret = float(np.mean(oos_rets[sn]))
             avg_dd = float(np.mean(oos_dds[sn]))
             total_nt = sum(oos_nts[sn])
             pct_pos = sum(1 for r in oos_rets[sn] if r > 0) / len(oos_rets[sn])
 
-            bpy = costs.get("bars_per_year", 252.0)
-            sc, ann_r, shrp, dsr_p = robust_score(avg_ret, avg_dd, total_nt, n,
-                                                  bars_per_year=bpy)
+            growth = 1.0 + avg_ret / 100.0
+            ann_r = (growth ** (1.0 / test_years) - 1.0) * 100.0 if growth > 0 else -100.0
+            if total_nt < 3:
+                shrp, dsr_p = 0.0, 0.0
+            else:
+                shrp, skew, kurt = moments[sn]
+                dsr_p = deflated_sharpe(shrp, len(evaluated), n_distinct_test_bars, skew, kurt,
+                                        bars_per_year=bpy, sr_variance=sr_variance)
 
             cpcv_score = shrp * pct_pos * (1.0 + max(0.0, dsr_p - 0.5))
 
@@ -998,7 +1122,7 @@ def run_cpcv_scan(
             sym_results[sn] = {
                 "params": best_params_all[sn],
                 "oos_ret_mean": avg_ret,
-                "oos_ret_std": float(np.std(oos_rets[sn], ddof=1)),
+                "oos_ret_std": float(np.std(oos_rets[sn], ddof=1)) if len(oos_rets[sn]) > 1 else 0.0,
                 "oos_dd_mean": avg_dd,
                 "oos_trades_total": total_nt,
                 "pct_splits_positive": pct_pos,

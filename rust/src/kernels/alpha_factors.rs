@@ -56,8 +56,13 @@ pub fn ofi(
 ///
 /// Simplified bar-level approximation:
 ///   1. Classify each bar as buy/sell by close vs previous close
-///   2. Accumulate into equal-size volume buckets
+///   2. Accumulate into volume buckets; a bucket closes once it holds
+///      1/n_buckets of the volume traded up to and including the current
+///      bar, so the bucket size never depends on later bars
 ///   3. VPIN = |buy_vol - sell_vol| / total_vol per bucket
+///
+/// The trailing incomplete bucket is not emitted.  Must stay identical to
+/// the Python fallback `quant_framework.alpha.order_flow._vpin_numba`.
 ///
 /// Ref: Easley, Lopez de Prado & O'Hara (2012)
 pub fn vpin(close: &[f64], volume: &[f64], n_buckets: usize) -> Vec<f64> {
@@ -67,18 +72,14 @@ pub fn vpin(close: &[f64], volume: &[f64], n_buckets: usize) -> Vec<f64> {
         return out;
     }
 
-    let total_vol: f64 = volume.iter().sum();
-    let bucket_size = total_vol / n_buckets as f64;
-    if bucket_size <= 0.0 {
-        return out;
-    }
-
+    let mut cum_vol = volume[0];
     let mut buy_vol = 0.0f64;
     let mut sell_vol = 0.0f64;
     let mut bucket_vol = 0.0f64;
 
     for i in 1..n {
         let v = volume[i];
+        cum_vol += v;
         if close[i] >= close[i - 1] {
             buy_vol += v;
         } else {
@@ -86,7 +87,8 @@ pub fn vpin(close: &[f64], volume: &[f64], n_buckets: usize) -> Vec<f64> {
         }
         bucket_vol += v;
 
-        if bucket_vol >= bucket_size {
+        let bucket_size = cum_vol / n_buckets as f64;
+        if bucket_size > 0.0 && bucket_vol >= bucket_size {
             let total = buy_vol + sell_vol;
             out[i] = if total > 0.0 {
                 (buy_vol - sell_vol).abs() / total

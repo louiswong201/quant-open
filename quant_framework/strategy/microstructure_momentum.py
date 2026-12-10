@@ -297,7 +297,7 @@ class MicrostructureMomentum(BaseStrategy):
             if ofi_strong and informed_flow and vol_in_zone:
                 stop_dist = self._adaptive_stop_distance(atr_val, vov_val)
                 self._trailing_stop[symbol] = price - stop_dist
-                return {"action": "buy", "symbol": symbol}
+                return {"action": "buy", "symbol": symbol, "shares": self._inverse_vol_size(price, yz_ann)}
 
         # Exit on OFI reversal (flow decelerating sharply)
         if holdings > 0 and ofi_roc < -self.entry_ofi_roc:

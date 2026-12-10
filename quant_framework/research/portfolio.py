@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from ..analysis.performance import sortino_ratio
 from .database import ResearchDB
 
 _log = logging.getLogger(__name__)
@@ -51,11 +52,10 @@ def compute_correlation_matrix(
             [h.get("ret_pct", 0) for h in reversed(trend)],
             dtype=np.float64,
         )
-        if len(ret_series) > 1:
-            daily_rets = np.diff(ret_series)
-        else:
-            daily_rets = np.array([], dtype=np.float64)
-        returns_dict[key] = daily_rets
+        # ret_pct is the cumulative total return (%) at each snapshot, so a
+        # period's return is the ratio of consecutive equity levels.
+        equity = np.maximum(1.0 + ret_series / 100.0, 1e-6)
+        returns_dict[key] = equity[1:] / equity[:-1] - 1.0
 
     if len(returns_dict) < 2:
         return pd.DataFrame(), returns_dict
@@ -94,7 +94,8 @@ def optimize_weights(
     4. Normalise to sum = 1.0
 
     ``bars_per_year`` must match the frequency of return arrays in
-    ``returns_dict`` (252 for daily, 1512 for 4h, 6048 for 1h).
+    ``returns_dict`` (252 for daily stock bars, 365 for daily crypto bars,
+    2190 for 24/7 4h bars, 8760 for 24/7 hourly bars).
 
     Returns {strategy_key: weight}.
     """
@@ -157,10 +158,12 @@ def optimize_weights_mvo(
     shrinkage: float = 0.5,
     max_weight: float = 0.40,
 ) -> Dict[str, float]:
-    """Mean-Variance Optimization with Ledoit-Wolf shrinkage.
+    """Mean-Variance Optimization with covariance shrinkage.
 
-    Markowitz (1952) with modern covariance shrinkage to avoid
-    ill-conditioned inverse. Uses scipy.optimize for constrained QP.
+    Markowitz (1952) with the sample covariance shrunk towards its diagonal
+    by the fixed intensity ``shrinkage`` (not the Ledoit-Wolf estimated
+    intensity) to avoid an ill-conditioned inverse. Uses scipy.optimize for
+    constrained QP.
 
     If target_return is None, maximizes Sharpe ratio (tangency portfolio).
     Otherwise, minimizes variance for the target return.
@@ -169,7 +172,7 @@ def optimize_weights_mvo(
         returns_dict: {strategy_key: returns_array}
         target_return: Target annual return. None = max Sharpe.
         bars_per_year: Annualization factor.
-        shrinkage: Ledoit-Wolf shrinkage intensity [0,1]. 0=sample, 1=diagonal.
+        shrinkage: Shrinkage intensity [0,1]. 0=sample, 1=diagonal.
         max_weight: Max weight per strategy.
 
     Returns:
@@ -191,7 +194,7 @@ def optimize_weights_mvo(
     mu = np.mean(R, axis=0) * bars_per_year  # annualized expected returns
     S = np.cov(R, rowvar=False, ddof=1) * bars_per_year  # annualized covariance
 
-    # Ledoit-Wolf shrinkage: S_shrunk = (1-α)*S + α*diag(S)
+    # Fixed-intensity shrinkage: S_shrunk = (1-α)*S + α*diag(S)
     S_diag = np.diag(np.diag(S))
     S = (1 - shrinkage) * S + shrinkage * S_diag
 
@@ -343,10 +346,7 @@ def portfolio_metrics(
     # Sharpe
     port_sharpe = float(mu / sig * ann) if sig > 1e-12 else 0.0
 
-    # Sortino
-    downside = port_rets[port_rets < 0]
-    down_std = float(np.std(downside, ddof=1)) if len(downside) > 1 else sig
-    port_sortino = float(mu / down_std * ann) if down_std > 1e-12 else 0.0
+    port_sortino = sortino_ratio(port_rets, 0.0, bars_per_year)
 
     # Max drawdown
     equity = np.cumprod(1 + port_rets)

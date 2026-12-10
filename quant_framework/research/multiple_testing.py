@@ -19,7 +19,8 @@ References:
 from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy import stats
 
@@ -132,6 +133,50 @@ def holm_bonferroni(
     )
 
 
+def _step_up(
+    p_values: Dict[str, float],
+    alpha: float,
+    dependence_factor: float,
+    method: str,
+    label: str,
+) -> MultipleTestReport:
+    """Step-up FDR procedure: reject p_(k) <= k * alpha / (m * dependence_factor)."""
+    m = len(p_values)
+    sorted_items = sorted(p_values.items(), key=lambda x: x[1])
+
+    # Step-up: find largest k where p_(k) <= k/m * alpha / dependence_factor
+    max_k = 0
+    for k, (name, p) in enumerate(sorted_items, 1):
+        if p <= (k / m) * alpha / dependence_factor:
+            max_k = k
+
+    # Compute adjusted p-values (with monotonicity enforcement)
+    adj_p_values = []
+    for k, (name, p) in enumerate(sorted_items, 1):
+        adj_p = min(p * m * dependence_factor / k, 1.0)
+        adj_p_values.append(adj_p)
+
+    # Enforce monotonicity from right to left
+    for i in range(len(adj_p_values) - 2, -1, -1):
+        adj_p_values[i] = min(adj_p_values[i], adj_p_values[i + 1])
+
+    results = []
+    for i, (name, p) in enumerate(sorted_items):
+        results.append(CorrectedResult(
+            name=name, raw_p=p, adjusted_p=adj_p_values[i],
+            significant=i < max_k, method=label, rank=i+1,
+        ))
+
+    n_sig = sum(r.significant for r in results)
+    fdr_est = (n_sig * alpha / m) if n_sig > 0 else 0.0
+    return MultipleTestReport(
+        method=method, alpha=alpha, n_tests=m,
+        n_significant=n_sig, n_rejected=n_sig,
+        fdr_estimate=min(fdr_est, 1.0),
+        results=results,
+    )
+
+
 def benjamini_hochberg(
     p_values: Dict[str, float],
     alpha: float = 0.05,
@@ -143,40 +188,11 @@ def benjamini_hochberg(
 
     This is what you should use for parameter scanning.
     """
-    m = len(p_values)
-    sorted_items = sorted(p_values.items(), key=lambda x: x[1])
+    return _step_up(p_values, alpha, 1.0, "benjamini_hochberg", "bh")
 
-    # Step-up: find largest k where p_(k) <= k/m * alpha
-    max_k = 0
-    for k, (name, p) in enumerate(sorted_items, 1):
-        if p <= (k / m) * alpha:
-            max_k = k
 
-    # Compute adjusted p-values (with monotonicity enforcement)
-    adj_p_values = []
-    for k, (name, p) in enumerate(sorted_items, 1):
-        adj_p = min(p * m / k, 1.0)
-        adj_p_values.append(adj_p)
-
-    # Enforce monotonicity from right to left
-    for i in range(len(adj_p_values) - 2, -1, -1):
-        adj_p_values[i] = min(adj_p_values[i], adj_p_values[i + 1])
-
-    results = []
-    for i, (name, p) in enumerate(sorted_items):
-        results.append(CorrectedResult(
-            name=name, raw_p=p, adjusted_p=adj_p_values[i],
-            significant=i < max_k, method="bh", rank=i+1,
-        ))
-
-    n_sig = sum(r.significant for r in results)
-    fdr_est = (n_sig * alpha / m) if n_sig > 0 else 0.0
-    return MultipleTestReport(
-        method="benjamini_hochberg", alpha=alpha, n_tests=m,
-        n_significant=n_sig, n_rejected=n_sig,
-        fdr_estimate=min(fdr_est, 1.0),
-        results=results,
-    )
+def _harmonic(m: int) -> float:
+    return sum(1.0 / k for k in range(1, m + 1))
 
 
 def benjamini_yekutieli(
@@ -186,42 +202,58 @@ def benjamini_yekutieli(
     """Benjamini-Yekutieli procedure (FDR under arbitrary dependence).
 
     Use when test statistics are correlated (e.g., overlapping parameter grids).
-    More conservative than BH but valid without independence assumption.
+    More conservative than BH but valid without independence assumption:
+    BH with every threshold divided by c(m) = 1 + 1/2 + ... + 1/m, so the
+    adjusted p-values are the BH ones multiplied by c(m) (capped at 1).
     """
-    m = len(p_values)
-    # Harmonic number correction
-    c_m = sum(1.0 / k for k in range(1, m + 1))
-    adjusted_alpha = alpha / c_m
-
-    # Apply BH with adjusted alpha
-    return benjamini_hochberg(p_values, alpha=adjusted_alpha)
+    return _step_up(p_values, alpha, _harmonic(len(p_values)), "benjamini_yekutieli", "by")
 
 
 def harvey_liu_zhu_threshold(
     n_tests: int,
     significance: float = 0.05,
+    method: str = "bonferroni",
+    t_stats: Optional[Sequence[float]] = None,
 ) -> float:
-    """Harvey-Liu-Zhu (2016) t-statistic threshold for multiple testing.
+    """|t|-statistic hurdle for ``n_tests`` two-sided tests (Harvey, Liu & Zhu 2016).
 
-    Given M strategy tests, returns the minimum |t-stat| for significance.
-    Accounts for the fact that with M tests, conventional t>2.0 is insufficient.
+    HLZ's multiple-testing adjustments, expressed as the minimum |t| that is
+    declared significant:
+
+    * ``"bonferroni"``: ``Phi^-1(1 - alpha / (2M))``; controls the
+      family-wise error rate (FWER) at ``significance``.
+    * ``"holm"`` (FWER) and ``"bhy"`` (Benjamini-Hochberg-Yekutieli, FDR under
+      arbitrary dependence) are step-wise and depend on all M observed
+      statistics, passed as ``t_stats``. The hurdle is the smallest |t| the
+      procedure rejects or, if it rejects nothing, the |t| the most
+      significant test would have needed.
 
     Returns:
-        Minimum t-statistic threshold
+        Minimum |t| for significance.
     """
-    if n_tests <= 1:
-        return stats.norm.ppf(1 - significance / 2)
+    alpha = significance
+    m = max(int(n_tests), 1)
+    if method == "bonferroni":
+        return float(stats.norm.ppf(1 - alpha / (2 * m)))
+    if method not in ("holm", "bhy"):
+        raise ValueError(f"method must be 'bonferroni', 'holm' or 'bhy', got {method!r}")
+    if t_stats is None or len(t_stats) != m:
+        raise ValueError(f"method {method!r} needs the {m} observed t-statistics")
 
-    # Expected max of M independent N(0,1) draws (Bonferroni approximation)
-    # HLZ use: E[max(Z_1,...,Z_M)] ≈ sqrt(2 * log(M))
-    t_threshold = np.sqrt(2 * np.log(n_tests))
-
-    # Apply finite-sample correction (from HLZ eq. 11)
-    euler_mascheroni = 0.5772156649
-    correction = euler_mascheroni / (2 * t_threshold) + np.log(2) / (2 * t_threshold)
-    t_threshold -= correction
-
-    return max(t_threshold, stats.norm.ppf(1 - significance / 2))
+    abs_t = np.sort(np.abs(np.asarray(t_stats, dtype=np.float64)))[::-1]
+    p_sorted = 2.0 * stats.norm.sf(abs_t)
+    k = np.arange(1, m + 1)
+    if method == "holm":
+        limits = alpha / (m - k + 1)
+        failed = np.flatnonzero(p_sorted > limits)
+        n_rejected = int(failed[0]) if len(failed) else m
+    else:
+        limits = k * alpha / (m * _harmonic(m))
+        passed = np.flatnonzero(p_sorted <= limits)
+        n_rejected = int(passed[-1]) + 1 if len(passed) else 0
+    if n_rejected == 0:
+        return float(stats.norm.ppf(1 - limits[0] / 2))
+    return float(abs_t[n_rejected - 1])
 
 
 @dataclass
@@ -249,9 +281,24 @@ class PreRegistration:
     frozen: bool = False
     _results: Dict[str, float] = field(default_factory=dict)
 
+    _LOCKED = ("hypotheses", "correction_method", "alpha", "frozen")
+
+    def __post_init__(self) -> None:
+        if self.correction_method not in _CORRECTIONS:
+            raise ValueError(f"unknown correction_method {self.correction_method!r}; "
+                             f"choose from {sorted(_CORRECTIONS)}")
+        if self.frozen:
+            super().__setattr__("hypotheses", MappingProxyType(dict(self.hypotheses)))
+
+    def __setattr__(self, name, value) -> None:
+        if name in self._LOCKED and getattr(self, "frozen", False):
+            raise AttributeError(f"pre-registration is frozen: cannot change {name!r}")
+        super().__setattr__(name, value)
+
     def freeze(self) -> None:
-        """Lock the test plan. No more hypotheses can be added."""
-        self.frozen = True
+        """Lock the test plan: hypotheses, correction method and alpha become read-only."""
+        super().__setattr__("hypotheses", MappingProxyType(dict(self.hypotheses)))
+        super().__setattr__("frozen", True)
         logger.info("Pre-registration frozen: %d hypotheses", len(self.hypotheses))
 
     def record_result(self, name: str, p_value: float) -> None:
@@ -272,11 +319,13 @@ class PreRegistration:
             for name in missing:
                 self._results[name] = 1.0
 
-        methods = {
-            "bonferroni": bonferroni,
-            "holm": holm_bonferroni,
-            "benjamini_hochberg": benjamini_hochberg,
-            "benjamini_yekutieli": benjamini_yekutieli,
-        }
-        fn = methods.get(self.correction_method, benjamini_hochberg)
-        return fn(self._results, self.alpha)
+        return _CORRECTIONS[self.correction_method](self._results, self.alpha)
+
+
+_CORRECTIONS = {
+    "bonferroni": bonferroni,
+    "holm": holm_bonferroni,
+    "holm_bonferroni": holm_bonferroni,
+    "benjamini_hochberg": benjamini_hochberg,
+    "benjamini_yekutieli": benjamini_yekutieli,
+}

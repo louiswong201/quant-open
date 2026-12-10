@@ -29,11 +29,20 @@ class CrossSectionalMomentum(BaseStrategy):
     top_k : int
         Number of assets in long and short legs. Default 3.
     rebalance_freq : int
-        Rebalance every N bars. Default 5.
+        Rebalance every N bars, starting with the first bar. Default 5.
     initial_capital : float
         Starting capital.
     capital_fraction : float
         Fraction of portfolio value allocated to positions.
+    universe : UniverseManager, CryptoUniverse or callable, optional
+        Point-in-time membership.  Symbols that are not members on the bar's
+        date are neither ranked nor held (positions are closed at the next
+        rebalance).  A ``UniverseManager`` is queried with
+        ``get_universe(date)``, a ``CryptoUniverse`` with
+        ``is_delisted(symbol, date)``, and a callable as ``universe(date)``
+        returning the member symbols.  Without it every symbol passed in is
+        tradeable on every bar, so a list picked with hindsight (today's
+        survivors) carries survivorship bias.
     """
 
     kernel_name = None  # No kernel fast-path for cross-sectional
@@ -45,6 +54,7 @@ class CrossSectionalMomentum(BaseStrategy):
         rebalance_freq: int = 5,
         initial_capital: float = 1_000_000,
         capital_fraction: float = 0.95,
+        universe: Any = None,
         **kwargs: Any,
     ):
         super().__init__(
@@ -56,8 +66,25 @@ class CrossSectionalMomentum(BaseStrategy):
         self.lookback = lookback
         self.top_k = top_k
         self.rebalance_freq = rebalance_freq
+        self.universe = universe
         self._min_lookback = lookback + 1
         self._bar_count = 0
+        if universe is None:
+            logger.warning(
+                "CrossSectionalMomentum has no point-in-time universe: all symbols are ranked on "
+                "every bar, so a hand-picked list of current survivors biases results upward. "
+                "Pass universe=UniverseManager/CryptoUniverse/callable to filter by date."
+            )
+
+    def _members(self, symbols, current_date) -> set:
+        """Symbols in the tradeable universe on current_date."""
+        if self.universe is None:
+            return set(symbols)
+        if hasattr(self.universe, "is_delisted"):
+            return {s for s in symbols if not self.universe.is_delisted(s, current_date)}
+        get_universe = getattr(self.universe, "get_universe", None)
+        members = get_universe(current_date) if get_universe is not None else self.universe(current_date)
+        return set(symbols) & set(members)
 
     # ------------------------------------------------------------------
     # BaseStrategy interface
@@ -83,10 +110,11 @@ class CrossSectionalMomentum(BaseStrategy):
         if current_prices is None:
             current_prices = {}
 
-        # ---- 1. Compute momentum for each symbol ----
+        # ---- 1. Compute momentum for each symbol in the universe ----
+        members = self._members(data.keys(), current_date)
         momentums: Dict[str, float] = {}
         for symbol, df in data.items():
-            if len(df) < self.lookback + 1:
+            if symbol not in members or len(df) < self.lookback + 1:
                 continue
             close = df["close"].values
             past_close = close[-(self.lookback + 1)]
@@ -105,8 +133,8 @@ class CrossSectionalMomentum(BaseStrategy):
         long_symbols = sorted_symbols[: self.top_k]
         short_symbols = sorted_symbols[-self.top_k :]
 
-        # ---- 3. Only rebalance every rebalance_freq bars ----
-        if self._bar_count % self.rebalance_freq != 1 and self._bar_count != 1:
+        # ---- 3. Only rebalance every rebalance_freq bars (bars 1, 1 + freq, ...) ----
+        if (self._bar_count - 1) % self.rebalance_freq != 0:
             return []
 
         # ---- 4. Compute target positions (equal weight, market-neutral) ----

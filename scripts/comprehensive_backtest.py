@@ -7,19 +7,26 @@ Comprehensive Backtest Pipeline — World-Class Quantitative Research
 
 Phase 0: Data Quality Audit
 Phase 1: Full Robust Walk-Forward Scan (18 strategies × 9 assets)
-Phase 2: Strategy Selection & Statistical Significance Filtering
-Phase 3: Detailed Equity Curve Analysis of Top Strategies
-Phase 4: Multi-Asset Portfolio Construction (EW / IV / RP)
-Phase 5: Cost Sensitivity & Regime Analysis
+Phase 2: Strategy Selection & Statistical Significance Filtering (fails closed)
+Phase 3: Out-of-Sample Equity of Top Strategies (stitched walk-forward test windows)
+Phase 4: Walk-Forward Multi-Asset Portfolio (EW / IV / ERC)
+Phase 5: Cost Sensitivity & Regime Analysis (out-of-sample)
 Phase 6: Report Generation
 
+Every number from Phase 3 on is out-of-sample: parameters are re-fitted on
+each walk-forward training window and only the following test window is
+scored.  If nothing passes the Phase 2 filters the pipeline stops; pass
+``--allow-relaxed`` to continue with weaker candidates, labelled RELAXED in
+the log, the report and the JSON.
+
 Usage:
-    python3 scripts/comprehensive_backtest.py [--fast] [--leverage 1]
+    python3 scripts/comprehensive_backtest.py [--fast] [--leverage 1] [--allow-relaxed]
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import json
 import logging
@@ -46,14 +53,19 @@ from quant_framework.backtest.config import BacktestConfig, safe_stop_loss
 from quant_framework.backtest.kernels import (
     DEFAULT_PARAM_GRIDS,
     KERNEL_NAMES,
+    eval_kernel,
     eval_kernel_detailed,
-    run_kernel_detailed,
+    scan_all_kernels,
     config_to_kernel_costs,
 )
+from quant_framework.backtest.portfolio_construction import (
+    _inverse_vol_weights,
+    _risk_parity_weights,
+)
 from quant_framework.backtest.robust_scan import (
+    DEFAULT_EMBARGO,
+    DEFAULT_WF_WINDOWS,
     run_robust_scan,
-    deflated_sharpe,
-    robust_score,
     RobustScanResult,
 )
 from quant_framework.analysis.performance import (
@@ -92,9 +104,10 @@ INTERVALS = {
 # ===========================================================================
 
 def load_csv(path: str) -> pd.DataFrame:
-    """Load OHLCV CSV, normalise columns."""
-    df = pd.read_csv(path, parse_dates=["date"])
+    """Load OHLCV CSV, normalise columns and timestamps (UTC)."""
+    df = pd.read_csv(path)
     df.columns = [c.lower().strip() for c in df.columns]
+    df["date"] = pd.to_datetime(df["date"], utc=True)
     df = df.sort_values("date").reset_index(drop=True)
     return df
 
@@ -234,21 +247,48 @@ class SelectedStrategy:
     bootstrap_mean: float
 
 
+@dataclass
+class Selection:
+    strategies: List[SelectedStrategy]
+    mode: str  # "strict", "relaxed" (explicitly allowed) or "none"
+    filters: str
+
+    @property
+    def relaxed(self) -> bool:
+        return self.mode == "relaxed"
+
+
+RELAXED_FILTERS = "Sharpe>0, Trades>=5 (no DSR/MC gate)"
+RELAXED_LABEL = "RELAXED MODE — strategies did NOT pass the statistical filters"
+
+
 def phase2_select(
     scan_result: RobustScanResult,
     min_sharpe: float = 0.3,
     min_trades: int = 10,
     min_dsr_p: float = 0.10,
-) -> List[SelectedStrategy]:
-    """Filter and rank strategies using statistical significance."""
+    min_mc_positive: float = 0.40,
+    allow_relaxed: bool = False,
+) -> Selection:
+    """Filter and rank strategies using statistical significance.
+
+    Fails closed: when nothing passes, the selection is empty unless
+    ``allow_relaxed`` is set, in which case the relaxed pool is returned
+    with ``mode == "relaxed"``.  Combos without robustness results (the
+    scan only runs MC/bootstrap above each symbol's median score) fail the
+    MC gate.
+    """
+    strict_filters = (f"Sharpe>={min_sharpe}, Trades>={min_trades}, "
+                      f"DSR_p>={min_dsr_p}, MC+>={min_mc_positive:.0%}")
     logger.info("=" * 60)
     logger.info("PHASE 2: STRATEGY SELECTION & SIGNIFICANCE FILTERING")
-    logger.info(f"  Filters: Sharpe>{min_sharpe}, Trades>{min_trades}, DSR_p>{min_dsr_p}")
+    logger.info(f"  Filters: {strict_filters}")
     logger.info("=" * 60)
 
     selected: List[SelectedStrategy] = []
     all_candidates: List[SelectedStrategy] = []  # relaxed pool
     total_tested = 0
+    no_robustness = 0
     for sym, strats in scan_result.per_symbol.items():
         for sn, info in strats.items():
             total_tested += 1
@@ -274,6 +314,9 @@ def phase2_select(
             if info.get("sharpe", 0) > 0 and info.get("oos_trades", 0) >= 5:
                 all_candidates.append(entry)
 
+            if info.get("mc_mean", 0) == 0 and info.get("mc_pct_positive", 0) == 0:
+                no_robustness += 1
+
             # Strict filters
             if info.get("sharpe", 0) < min_sharpe:
                 continue
@@ -281,30 +324,44 @@ def phase2_select(
                 continue
             if info.get("dsr_p", 0) < min_dsr_p:
                 continue
-            mc_pos = info.get("mc_pct_positive", 0)
-            if mc_pos < 0.40 and info.get("mc_mean", 0) != 0:
+            if info.get("mc_pct_positive", 0) < min_mc_positive:
                 continue
 
             selected.append(entry)
 
     selected.sort(key=lambda s: s.wf_score, reverse=True)
-    logger.info(f"  {len(selected)}/{total_tested} strategy-asset combos passed strict filters")
+    logger.info(f"  {len(selected)}/{total_tested} strategy-asset combos passed strict filters "
+                f"({no_robustness} had no robustness results and cannot pass the MC gate)")
 
-    # If nothing passed strict filters, relax to just positive Sharpe + min trades
-    if not selected and all_candidates:
-        logger.info("  Relaxing filters: Sharpe>0, Trades>5 (no DSR/MC gate)")
-        selected = all_candidates
-        selected.sort(key=lambda s: s.wf_score, reverse=True)
-        logger.info(f"  {len(selected)} combos with relaxed filters")
+    if selected:
+        selection = Selection(selected, "strict", strict_filters)
+    elif allow_relaxed and all_candidates:
+        all_candidates.sort(key=lambda s: s.wf_score, reverse=True)
+        logger.warning(f"  {RELAXED_LABEL}.")
+        logger.warning(f"  --allow-relaxed: continuing with {len(all_candidates)} combos "
+                       f"passing only {RELAXED_FILTERS}")
+        selection = Selection(all_candidates, "relaxed", RELAXED_FILTERS)
+    else:
+        selection = Selection([], "none", strict_filters)
 
-    # Print top 20
-    for i, s in enumerate(selected[:20]):
+    for i, s in enumerate(selection.strategies[:20]):
         logger.info(f"  #{i+1:2d} {s.symbol:5s} {s.strategy:12s} "
                      f"Sharpe={s.sharpe:+.2f} Ann={s.ann_ret:+.1f}% "
                      f"DD={s.oos_dd:.1f}% Trades={s.oos_trades:3d} "
                      f"DSR_p={s.dsr_p:.3f} MC+={s.mc_pct_positive:.0%}")
 
-    return selected
+    return selection
+
+
+def require_selection(selection: Selection) -> None:
+    """Stop the pipeline when Phase 2 selected nothing (fail closed)."""
+    if selection.strategies:
+        return
+    raise SystemExit(
+        f"No strategy-asset combination passed the Phase 2 filters ({selection.filters}). "
+        f"Stopping instead of reporting unvalidated strategies. Re-run with --allow-relaxed "
+        f"to continue with {RELAXED_FILTERS} candidates; every output is then labelled RELAXED."
+    )
 
 
 # ===========================================================================
@@ -312,58 +369,159 @@ def phase2_select(
 # ===========================================================================
 
 @dataclass
+class WindowFit:
+    params: Optional[tuple]
+    gated: bool  # rejected by the validation gate: the test window stays flat
+
+
+@dataclass
 class DetailedResult:
     symbol: str
     strategy: str
-    params: tuple
+    params: tuple  # last walk-forward window's params (what would trade next)
     metrics: Dict[str, float]
-    equity: np.ndarray = field(repr=False)
+    equity: pd.Series = field(repr=False)  # stitched OOS equity, indexed by bar timestamp
     n_trades: int = 0
+    windows: List[WindowFit] = field(default_factory=list)
+
+
+def wf_splits(
+    n: int,
+    windows: List[Tuple[float, float, float]] = DEFAULT_WF_WINDOWS,
+    embargo: int = DEFAULT_EMBARGO,
+) -> List[Tuple[int, int, int, int]]:
+    """(train_end, val_start, test_start, test_end) bar indices per window.
+
+    Same split rule as ``robust_scan``: train on ``[0, train_end)``,
+    validate on ``[val_start, test_start)``, test on ``[test_start, test_end)``.
+    """
+    splits = []
+    for tr_pct, va_pct, te_pct in windows:
+        tr_end = int(n * tr_pct)
+        va_start = min(tr_end + embargo, int(n * va_pct))
+        va_end = int(n * va_pct)
+        te_end = min(int(n * te_pct), n)
+        if va_end > te_end:
+            va_end = te_end
+        if va_start >= va_end:
+            va_start = va_end
+        splits.append((tr_end, va_start, va_end, te_end))
+    return splits
+
+
+def _kernel_cost_args(costs: Dict[str, float]) -> Tuple[tuple, Dict[str, float]]:
+    positional = (costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"])
+    keyword = {"dc_short": costs["dc_short"], "sl": costs["sl"],
+               "pfrac": costs["pfrac"], "sl_slip": costs["sl_slip"]}
+    return positional, keyword
+
+
+def wf_fit(
+    strategy: str,
+    D: Dict[str, np.ndarray],
+    config: BacktestConfig,
+    splits: List[Tuple[int, int, int, int]],
+) -> List[WindowFit]:
+    """Re-run robust_scan's per-window parameter search for one strategy.
+
+    Parameters come from the training slice only; robust_scan's validation
+    gate (train > +20% but validation < -half of it) marks a window gated.
+    """
+    pos, kw = _kernel_cost_args(config_to_kernel_costs(config))
+    c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+    fits = []
+    for tr_end, va_start, va_end, _te_end in splits:
+        res = scan_all_kernels(c[:tr_end], o[:tr_end], h[:tr_end], l[:tr_end],
+                               config, strategies=[strategy]).get(strategy)
+        if res is None or res["params"] is None:
+            fits.append(WindowFit(None, True))
+            continue
+        va_r, _, _ = eval_kernel(strategy, res["params"], c[va_start:va_end], o[va_start:va_end],
+                                 h[va_start:va_end], l[va_start:va_end], *pos, **kw)
+        tr_r = res["ret"]
+        fits.append(WindowFit(res["params"], bool(tr_r > 20.0 and va_r < -tr_r * 0.5)))
+    return fits
+
+
+def wf_oos_equity(
+    strategy: str,
+    fits: List[WindowFit],
+    D: Dict[str, np.ndarray],
+    dates: pd.DatetimeIndex,
+    config: BacktestConfig,
+    splits: List[Tuple[int, int, int, int]],
+) -> Tuple[pd.Series, int]:
+    """Stitched equity of the test windows only, each traded with its own fit.
+
+    Test windows start flat with cold indicators, as in robust_scan.
+    """
+    pos, kw = _kernel_cost_args(config_to_kernel_costs(config))
+    c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+    parts: List[np.ndarray] = []
+    index: List[pd.DatetimeIndex] = []
+    level = 1.0
+    n_trades = 0
+    for fit, (_tr, _vs, te_start, te_end) in zip(fits, splits):
+        if te_end <= te_start:
+            continue
+        if fit.gated:
+            seg = np.ones(te_end - te_start)
+        else:
+            _r, _d, nt, seg, _f, _p = eval_kernel_detailed(
+                strategy, fit.params, c[te_start:te_end], o[te_start:te_end],
+                h[te_start:te_end], l[te_start:te_end], *pos, **kw)
+            n_trades += int(nt)
+        seg = np.asarray(seg, dtype=np.float64)
+        normed = seg / max(seg[0], 1e-10) * level
+        level = float(normed[-1])
+        parts.append(normed)
+        index.append(dates[te_start:te_end])
+    if not parts:
+        return pd.Series(dtype=np.float64), 0
+    return pd.Series(np.concatenate(parts), index=index[0].append(index[1:])), n_trades
 
 
 def phase3_detailed(
     selected: List[SelectedStrategy],
     data: Dict[str, Dict[str, np.ndarray]],
+    dates: Dict[str, pd.DatetimeIndex],
     config: BacktestConfig,
     top_n: int = 30,
 ) -> List[DetailedResult]:
-    """Run detailed backtests with full equity curves for top strategies."""
+    """Out-of-sample equity of the top strategies: stitched walk-forward test windows."""
     logger.info("=" * 60)
-    logger.info(f"PHASE 3: DETAILED EQUITY ANALYSIS (top {top_n})")
+    logger.info(f"PHASE 3: OUT-OF-SAMPLE EQUITY ANALYSIS (top {top_n}, walk-forward test windows only)")
     logger.info("=" * 60)
 
-    costs = config_to_kernel_costs(config)
-    bpy = costs["bars_per_year"]
+    bpy = config.bars_per_year
     results = []
 
     for s in selected[:top_n]:
         D = data[s.symbol]
-        c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+        splits = wf_splits(len(D["c"]))
+        fits = wf_fit(s.strategy, D, config, splits)
+        eq, nt = wf_oos_equity(s.strategy, fits, D, dates[s.symbol], config, splits)
+        if len(eq) < 2:
+            continue
+        if fits[-1].params is not None and tuple(fits[-1].params) != tuple(s.params):
+            logger.warning(f"  {s.symbol} {s.strategy}: re-fitted last-window params {fits[-1].params} "
+                           f"differ from the scan's {s.params}")
 
-        r, d, nt, eq, fpos, pos_arr = eval_kernel_detailed(
-            s.strategy, s.params, c, o, h, l,
-            costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-            costs["dc"], costs.get("dc_short", 0.0),
-            costs["sl"], costs["pfrac"], costs["sl_slip"],
-        )
-
-        m = equity_metrics(eq, bpy)
-        m["oos_ret_pct"] = r
-        m["oos_dd_pct"] = d
+        m = equity_metrics(eq.values, bpy)
         m["n_trades"] = nt
-
-        # Win rate from position changes
-        pos_changes = np.diff(pos_arr)
-        n_exits = np.sum(pos_changes != 0)
+        bh = bh_metrics(D["c"][splits[0][2]:splits[-1][3]], bpy)
+        m["bh_ret_pct"] = bh["ret_pct"]
+        m["bh_sharpe"] = bh["sharpe"]
 
         results.append(DetailedResult(
             symbol=s.symbol, strategy=s.strategy, params=s.params,
-            metrics=m, equity=eq, n_trades=nt,
+            metrics=m, equity=eq, n_trades=nt, windows=fits,
         ))
 
         logger.info(f"  {s.symbol:5s} {s.strategy:12s} "
+                     f"OOS {eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d} "
                      f"Ret={m['ret_pct']:+.1f}% Sharpe={m['sharpe']:+.2f} "
-                     f"DD={m['max_dd']:.1f}% Trades={nt}")
+                     f"DD={m['max_dd']:.1f}% Trades={nt} B&H={bh['ret_pct']:+.1f}%")
 
     return results
 
@@ -375,97 +533,115 @@ def phase3_detailed(
 @dataclass
 class PortfolioResult:
     name: str
-    weights: Dict[str, float]
-    strategy_map: Dict[str, str]
-    equity: np.ndarray = field(repr=False)
+    weights: Dict[str, float]  # set at the last rebalance
+    strategy_map: Dict[str, str]  # chosen at the last rebalance
+    equity: pd.Series = field(repr=False)
     metrics: Dict[str, float] = field(default_factory=dict)
+    rebalances: List[Dict[str, Any]] = field(default_factory=list)
+
+
+PORTFOLIO_METHODS = ("Equal Weight", "Inverse Volatility", "Risk Parity (ERC)")
+
+
+def allocation_weights(method: str, hist: np.ndarray) -> np.ndarray:
+    """Long-only weights from past sleeve returns ``hist`` (bars x sleeves).
+
+    Inverse-vol and equal-risk-contribution weights come from
+    ``portfolio_construction`` without a weight cap; sleeves that never
+    moved get zero weight there.
+    """
+    n = hist.shape[1]
+    if method == "Equal Weight":
+        return np.full(n, 1.0 / n)
+    live = hist.std(axis=0, ddof=1) > 1e-12
+    if not live.any():
+        return np.full(n, 1.0 / n)
+    cov = np.atleast_2d(np.cov(hist[:, live], rowvar=False))
+    w = np.zeros(n)
+    if method == "Inverse Volatility":
+        w[live] = _inverse_vol_weights(cov, max_weight=1.0)
+    else:
+        w[live] = _risk_parity_weights(cov, max_weight=1.0)
+    return w
+
+
+def _bar_sharpe(r: np.ndarray) -> float:
+    sd = np.std(r, ddof=1) if len(r) > 1 else 0.0
+    return float(np.mean(r) / sd) if sd > 1e-12 else 0.0
 
 
 def phase4_portfolio(
     detailed: List[DetailedResult],
-    data: Dict[str, Dict[str, np.ndarray]],
     bars_per_year: float,
+    n_blocks: int = len(DEFAULT_WF_WINDOWS),
+    min_block_bars: int = 20,
 ) -> List[PortfolioResult]:
-    """Construct multi-asset portfolios from top strategies."""
+    """Walk-forward multi-asset portfolio built from the Phase 3 OOS sleeves.
+
+    Sleeves are aligned on the timestamps they all share, and that common
+    OOS timeline is cut into ``n_blocks`` blocks.  At the start of every
+    block after the first, each symbol's strategy (best trailing OOS Sharpe)
+    and the weights are estimated from earlier blocks only; the block is
+    then held without rebalancing.  The first block is estimation-only.
+    """
     logger.info("=" * 60)
-    logger.info("PHASE 4: MULTI-ASSET PORTFOLIO CONSTRUCTION")
+    logger.info("PHASE 4: WALK-FORWARD MULTI-ASSET PORTFOLIO")
     logger.info("=" * 60)
 
-    # Select best strategy per symbol (by Sharpe)
-    best_per_sym: Dict[str, DetailedResult] = {}
+    sleeves: Dict[Tuple[str, str], pd.Series] = {}
     for d in detailed:
-        sym = d.symbol
-        if sym not in best_per_sym or d.metrics["sharpe"] > best_per_sym[sym].metrics["sharpe"]:
-            best_per_sym[sym] = d
-
-    if len(best_per_sym) < 2:
+        sleeves.setdefault((d.symbol, d.strategy), d.equity)
+    symbols = sorted({sym for sym, _ in sleeves})
+    if len(symbols) < 2:
         logger.warning("  Not enough assets for portfolio construction")
         return []
 
-    symbols = sorted(best_per_sym.keys())
-    n_assets = len(symbols)
-    logger.info(f"  {n_assets} assets selected for portfolio")
-
-    # Align equity curves to common length (trim to shortest)
-    min_len = min(len(best_per_sym[s].equity) for s in symbols)
-    equities = {s: best_per_sym[s].equity[:min_len] for s in symbols}
-
-    # Compute returns matrix
-    returns = np.column_stack([
-        np.diff(equities[s]) / np.maximum(equities[s][:-1], 1e-10)
-        for s in symbols
-    ])  # shape: (min_len-1, n_assets)
-
-    # --- Method 1: Equal Weight ---
-    ew_weights = {s: 1.0 / n_assets for s in symbols}
-
-    # --- Method 2: Inverse Volatility ---
-    vols = np.std(returns, axis=0, ddof=1)
-    vols = np.maximum(vols, 1e-10)
-    inv_vol = 1.0 / vols
-    inv_vol_norm = inv_vol / inv_vol.sum()
-    iv_weights = {s: float(inv_vol_norm[i]) for i, s in enumerate(symbols)}
-
-    # --- Method 3: Risk Parity (equal risk contribution) ---
-    cov = np.cov(returns.T)
-    # Iterative risk parity
-    w = np.ones(n_assets) / n_assets
-    for _ in range(100):
-        port_vol = np.sqrt(w @ cov @ w)
-        if port_vol < 1e-12:
-            break
-        mrc = cov @ w / port_vol  # marginal risk contribution
-        rc = w * mrc  # risk contribution
-        rc = np.maximum(rc, 1e-12)
-        w_new = (1.0 / rc)
-        w_new = w_new / w_new.sum()
-        if np.max(np.abs(w_new - w)) < 1e-8:
-            break
-        w = w_new
-    rp_weights = {s: float(w[i]) for i, s in enumerate(symbols)}
+    keys = sorted(sleeves)
+    eq = pd.DataFrame({i: sleeves[k] for i, k in enumerate(keys)}).dropna().sort_index()
+    if len(eq) < n_blocks * min_block_bars:
+        logger.warning(f"  Only {len(eq)} common OOS timestamps across {len(symbols)} assets; "
+                       f"need {n_blocks * min_block_bars} for a walk-forward portfolio")
+        return []
+    rets = eq.pct_change().fillna(0.0).to_numpy()
+    bounds = np.linspace(0, len(eq), n_blocks + 1).astype(int)
+    by_symbol = {sym: [i for i, k in enumerate(keys) if k[0] == sym] for sym in symbols}
+    logger.info(f"  {len(symbols)} assets, {len(keys)} candidate sleeves, {len(eq)} common OOS bars "
+                f"({eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d}); "
+                f"evaluated from {eq.index[bounds[1]]:%Y-%m-%d}")
+    logger.info("  Note: Phase 2 gated the candidates on statistics spanning the whole OOS period.")
 
     portfolios = []
-    for name, weights in [("Equal Weight", ew_weights),
-                           ("Inverse Volatility", iv_weights),
-                           ("Risk Parity", rp_weights)]:
-        # Construct portfolio equity
-        w_arr = np.array([weights[s] for s in symbols])
-        port_returns = returns @ w_arr
-        port_eq = np.ones(len(port_returns) + 1)
-        port_eq[1:] = np.cumprod(1.0 + port_returns)
-
-        m = equity_metrics(port_eq, bars_per_year)
-        strat_map = {s: best_per_sym[s].strategy for s in symbols}
-
+    for method in PORTFOLIO_METHODS:
+        level = 1.0
+        parts = [np.array([1.0])]
+        rebalances: List[Dict[str, Any]] = []
+        for b in range(1, n_blocks):
+            start, end = bounds[b], bounds[b + 1]
+            hist = rets[1:start]
+            cols = [max(by_symbol[sym], key=lambda i: _bar_sharpe(hist[:, i])) for sym in symbols]
+            w = allocation_weights(method, hist[:, cols])
+            growth = np.cumprod(1.0 + rets[start:end][:, cols], axis=0)
+            block = level * (growth @ w)
+            parts.append(block)
+            level = float(block[-1])
+            rebalances.append({
+                "date": eq.index[start],
+                "weights": {sym: float(w[j]) for j, sym in enumerate(symbols)},
+                "strategies": {sym: keys[cols[j]][1] for j, sym in enumerate(symbols)},
+            })
+        equity = pd.Series(np.concatenate(parts), index=eq.index[bounds[1] - 1:bounds[-1]])
+        m = equity_metrics(equity.values, bars_per_year)
+        last = rebalances[-1]
         portfolios.append(PortfolioResult(
-            name=name, weights=weights, strategy_map=strat_map,
-            equity=port_eq, metrics=m,
+            name=method, weights=last["weights"], strategy_map=last["strategies"],
+            equity=equity, metrics=m, rebalances=rebalances,
         ))
 
-        w_str = " | ".join(f"{s}:{weights[s]:.1%}" for s in symbols)
-        logger.info(f"  [{name}]  Sharpe={m['sharpe']:+.2f} Ret={m['ann_ret']:+.1f}% "
+        logger.info(f"  [{method}]  Sharpe={m['sharpe']:+.2f} Ret={m['ann_ret']:+.1f}% "
                      f"DD={m['max_dd']:.1f}% Vol={m['vol']:.1f}%")
-        logger.info(f"    Weights: {w_str}")
+        for rb in rebalances:
+            w_str = " | ".join(f"{s}:{rb['weights'][s]:.1%} {rb['strategies'][s]}" for s in symbols)
+            logger.info(f"    {rb['date']:%Y-%m-%d}  {w_str}")
 
     return portfolios
 
@@ -474,85 +650,104 @@ def phase4_portfolio(
 #  Phase 5: Cost Sensitivity & Regime Analysis
 # ===========================================================================
 
+COST_SCENARIO_SCALES = {"optimistic": 0.5, "base": 1.0, "pessimistic": 2.0}
+
+
+def scale_costs(config: BacktestConfig, k: float) -> BacktestConfig:
+    """``config`` with every cost component (commission, slippage, funding,
+    borrow, stop slippage) multiplied by ``k``; everything else unchanged."""
+    if k == 1.0:
+        return config
+    changes: Dict[str, Any] = dict(
+        commission_pct_buy=config.effective_commission_pct_buy * k,
+        commission_pct_sell=config.effective_commission_pct_sell * k,
+        slippage_bps_buy=config.slippage_bps_buy * k,
+        slippage_bps_sell=config.slippage_bps_sell * k,
+        daily_funding_rate=config.daily_funding_rate * k,
+        short_borrow_rate_annual=config.short_borrow_rate_annual * k,
+        stop_loss_slippage_pct=config.stop_loss_slippage_pct * k,
+    )
+    if config.asset_class.startswith("crypto"):
+        changes.update(commission_pct_maker=config.commission_pct_maker * k,
+                       commission_pct_taker=config.commission_pct_taker * k)
+    return dataclasses.replace(config, **changes)
+
+
+def cost_scenarios(base_config: BacktestConfig) -> Dict[str, BacktestConfig]:
+    return {name: scale_costs(base_config, k) for name, k in COST_SCENARIO_SCALES.items()}
+
+
+def describe_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
+    """The cost parameters the kernels actually receive for ``config``."""
+    co = config_to_kernel_costs(config)
+    return {
+        "cm_per_side": co["cm"],
+        "slip_buy_bps": (co["sb"] - 1.0) * 1e4,
+        "slip_sell_bps": (1.0 - co["ss"]) * 1e4,
+        "funding_per_bar": co["dc"],
+        "borrow_per_bar": co["dc_short"],
+        "stop_slip": co["sl_slip"],
+    }
+
+
 def phase5_cost_sensitivity(
-    selected: List[SelectedStrategy],
+    detailed: List[DetailedResult],
     data: Dict[str, Dict[str, np.ndarray]],
+    dates: Dict[str, pd.DatetimeIndex],
     base_config: BacktestConfig,
     top_n: int = 10,
 ) -> Dict[str, Any]:
-    """Test strategy robustness to cost assumptions."""
+    """OOS robustness to cost assumptions and across OOS halves.
+
+    Each strategy keeps its Phase 3 per-window fits; only the costs of the
+    test-window evaluation change.
+    """
     logger.info("=" * 60)
-    logger.info("PHASE 5: COST SENSITIVITY & REGIME ANALYSIS")
+    logger.info("PHASE 5: COST SENSITIVITY & REGIME ANALYSIS (out-of-sample)")
     logger.info("=" * 60)
 
-    cost_scenarios = {
-        "optimistic": BacktestConfig.crypto(
-            leverage=base_config.leverage,
-            stop_loss_pct=base_config.stop_loss_pct,
-            interval="4h",
-        ),
-        "base": base_config,
-        "pessimistic": BacktestConfig(
-            commission_pct_buy=0.001,
-            commission_pct_sell=0.001,
-            slippage_bps_buy=8.0,
-            slippage_bps_sell=8.0,
-            leverage=base_config.leverage,
-            allow_short=True,
-            allow_fractional_shares=True,
-            daily_funding_rate=0.0005,
-            funding_leverage_scaling=True,
-            stop_loss_pct=base_config.stop_loss_pct,
-            interval="4h",
-            bars_per_year=2190.0,
-            bars_per_day=6.0,
-        ),
-    }
+    scenarios = cost_scenarios(base_config)
+    for name, cfg in scenarios.items():
+        kc = describe_kernel_costs(cfg)
+        logger.info(f"  {name:11s} x{COST_SCENARIO_SCALES[name]:.1f}: kernel cm={kc['cm_per_side']:.5f}/side "
+                    f"slip={kc['slip_buy_bps']:.2f}/{kc['slip_sell_bps']:.2f}bps "
+                    f"funding={kc['funding_per_bar']:.2e}/bar stop_slip={kc['stop_slip']:.4f}")
 
-    results = {}
-    for s in selected[:top_n]:
-        key = f"{s.symbol}_{s.strategy}"
-        results[key] = {"symbol": s.symbol, "strategy": s.strategy, "params": s.params}
-        D = data[s.symbol]
-        c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+    bpy = base_config.bars_per_year
+    results: Dict[str, Any] = {}
+    for d in detailed[:top_n]:
+        key = f"{d.symbol}_{d.strategy}"
+        results[key] = {"symbol": d.symbol, "strategy": d.strategy, "params": d.params}
+        D = data[d.symbol]
+        splits = wf_splits(len(D["c"]))
 
-        for scenario_name, cfg in cost_scenarios.items():
-            costs = config_to_kernel_costs(cfg)
-            bpy = costs["bars_per_year"]
-            r, d, nt, eq, _, _ = eval_kernel_detailed(
-                s.strategy, s.params, c, o, h, l,
-                costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-                costs["dc"], costs.get("dc_short", 0.0),
-                costs["sl"], costs["pfrac"], costs["sl_slip"],
-            )
-            m = equity_metrics(eq, bpy)
+        for scenario_name, cfg in scenarios.items():
+            eq = d.equity if cfg is base_config else wf_oos_equity(
+                d.strategy, d.windows, D, dates[d.symbol], cfg, splits)[0]
+            m = equity_metrics(eq.values, bpy)
             results[key][scenario_name] = {
                 "sharpe": m["sharpe"], "ann_ret": m["ann_ret"],
                 "max_dd": m["max_dd"], "ret_pct": m["ret_pct"],
             }
 
-        # Regime analysis: split data into halves
-        mid = len(c) // 2
-        for half_name, sl in [("first_half", slice(0, mid)), ("second_half", slice(mid, None))]:
-            costs = config_to_kernel_costs(base_config)
-            bpy = costs["bars_per_year"]
-            r, d, nt, eq, _, _ = eval_kernel_detailed(
-                s.strategy, s.params, c[sl], o[sl], h[sl], l[sl],
-                costs["sb"], costs["ss"], costs["cm"], costs["lev"],
-                costs["dc"], costs.get("dc_short", 0.0),
-                costs["sl"], costs["pfrac"], costs["sl_slip"],
-            )
-            m = equity_metrics(eq, bpy)
+        mid = len(d.equity) // 2
+        for half_name, part in [("first_half", d.equity.iloc[:mid + 1]),
+                                ("second_half", d.equity.iloc[mid:])]:
+            m = equity_metrics(part.values, bpy)
             results[key][half_name] = {"sharpe": m["sharpe"], "ann_ret": m["ann_ret"]}
 
-        b = results[key].get("base", {})
-        p = results[key].get("pessimistic", {})
-        logger.info(f"  {s.symbol:5s} {s.strategy:12s} "
-                     f"Base_SR={b.get('sharpe', 0):+.2f} → Pess_SR={p.get('sharpe', 0):+.2f} "
-                     f"H1_SR={results[key].get('first_half', {}).get('sharpe', 0):+.2f} "
-                     f"H2_SR={results[key].get('second_half', {}).get('sharpe', 0):+.2f}")
+        o = results[key]["optimistic"]
+        b = results[key]["base"]
+        p = results[key]["pessimistic"]
+        logger.info(f"  {d.symbol:5s} {d.strategy:12s} "
+                     f"Opt_SR={o['sharpe']:+.2f} Base_SR={b['sharpe']:+.2f} → Pess_SR={p['sharpe']:+.2f} "
+                     f"H1_SR={results[key]['first_half']['sharpe']:+.2f} "
+                     f"H2_SR={results[key]['second_half']['sharpe']:+.2f}")
 
-    return results
+    return {
+        "scenarios": {name: describe_kernel_costs(cfg) for name, cfg in scenarios.items()},
+        "strategies": results,
+    }
 
 
 # ===========================================================================
@@ -562,7 +757,7 @@ def phase5_cost_sensitivity(
 def phase6_report(
     audit: Dict[str, Any],
     scan_result: RobustScanResult,
-    selected: List[SelectedStrategy],
+    selection: Selection,
     detailed: List[DetailedResult],
     portfolios: List[PortfolioResult],
     cost_sensitivity: Dict[str, Any],
@@ -575,19 +770,28 @@ def phase6_report(
     logger.info("PHASE 6: REPORT GENERATION")
     logger.info("=" * 60)
 
+    selected = selection.strategies
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     lines = []
     w = lines.append
+    kc = describe_kernel_costs(config)
 
     w(f"# Comprehensive Backtest Report")
     w(f"")
+    if selection.relaxed:
+        w(f"> **{RELAXED_LABEL}** (run with `--allow-relaxed`). No strategy passed the strict "
+          f"filters; everything below uses candidates passing only {RELAXED_FILTERS}. "
+          f"These results are not statistically validated.")
+        w(f"")
     w(f"**Generated**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     w(f"**Pipeline Duration**: {elapsed:.0f} seconds")
+    w(f"**Selection Mode**: {selection.mode.upper()} ({selection.filters})")
     w(f"**Configuration**: Leverage={config.leverage}x, Interval={config.interval}, "
       f"SL={config.stop_loss_pct}, Fill=next_open")
-    w(f"**Costs**: Commission={config.effective_commission_pct_buy*100:.2f}% (blended maker/taker), "
-      f"Slippage={config.slippage_bps_buy:.1f}bps, "
-      f"Funding={config.daily_funding_rate*100:.2f}%/day")
+    w(f"**Costs**: Commission={kc['cm_per_side']*100:.3f}%/side "
+      f"(maker_ratio={config.maker_ratio:.0%}), "
+      f"Slippage={kc['slip_buy_bps']:.1f}bps (leverage-scaled), "
+      f"Funding={config.daily_funding_rate*100:.3f}%/day on notional")
     w(f"")
 
     # --- Executive Summary ---
@@ -596,14 +800,19 @@ def phase6_report(
     w(f"- **Assets Tested**: {len(audit)} crypto perpetual futures")
     w(f"- **Strategies Tested**: {len(KERNEL_NAMES)} (all kernel types)")
     w(f"- **Total Parameter Combinations**: {scan_result.total_combos:,}")
-    w(f"- **Walk-Forward Windows**: 6 overlapping train/val/test splits")
+    w(f"- **Walk-Forward Windows**: {len(DEFAULT_WF_WINDOWS)} expanding train/val/test splits")
     w(f"- **Robustness Layers**: Monte Carlo perturbation, OHLC shuffle, block bootstrap, Deflated Sharpe")
-    w(f"- **Strategies Passing All Filters**: {len(selected)}")
+    if selection.relaxed:
+        w(f"- **Strategies Passing All Filters**: 0 — RELAXED mode continued with "
+          f"{len(selected)} unvalidated candidates")
+    else:
+        w(f"- **Strategies Passing All Filters**: {len(selected)}")
     w(f"")
 
     if selected:
         best = selected[0]
-        w(f"**Top Strategy**: {best.symbol} — {best.strategy} "
+        w(f"**Top {'Relaxed Candidate' if selection.relaxed else 'Strategy'}**: "
+          f"{best.symbol} — {best.strategy} "
           f"(Sharpe={best.sharpe:+.2f}, Ann.Ret={best.ann_ret:+.1f}%, "
           f"Max DD={best.oos_dd:.1f}%)")
     w(f"")
@@ -631,10 +840,13 @@ def phase6_report(
     w(f"")
 
     # --- Phase 2: Strategy Selection ---
-    w(f"## Phase 2: Strategy Selection (Passed Statistical Filters)")
+    if selection.relaxed:
+        w(f"## Phase 2: Strategy Selection — {RELAXED_LABEL}")
+    else:
+        w(f"## Phase 2: Strategy Selection (Passed Statistical Filters)")
     w(f"")
     if selected:
-        w(f"**Filters Applied**: Sharpe > 0.3, Trades > 10, DSR p-value > 0.10, MC positive > 40%")
+        w(f"**Filters Applied**: {selection.filters}")
         w(f"")
         w(f"| Rank | Symbol | Strategy | Params | OOS Sharpe | Ann. Ret | Max DD | Trades | DSR p | MC+ % | Bootstrap |")
         w(f"|------|--------|----------|--------|-----------|----------|--------|--------|-------|-------|-----------|")
@@ -652,28 +864,37 @@ def phase6_report(
           f"Consider relaxing criteria or reviewing cost assumptions.")
         w(f"")
 
-    # --- Phase 3: Detailed Analysis ---
-    w(f"## Phase 3: Detailed Equity Analysis (vs Buy-and-Hold)")
+    # --- Phase 3: Out-of-Sample Analysis ---
+    w(f"## Phase 3: Out-of-Sample Equity (stitched walk-forward test windows, vs Buy-and-Hold)")
     w(f"")
     if detailed:
-        w(f"| Symbol | Strategy | Total Ret | Ann. Ret | Sharpe | Sortino | Max DD | Calmar | Trades | B&H Ret |")
-        w(f"|--------|----------|----------|----------|--------|---------|--------|--------|--------|---------|")
+        w(f"Parameters re-fitted on each training window; only the following test window is scored. "
+          f"Buy-and-hold covers the same OOS span.")
+        w(f"")
+        w(f"| Symbol | Strategy | OOS Span | Total Ret | Ann. Ret | Sharpe | Sortino | Max DD | Calmar | Trades | B&H Ret | B&H Sharpe |")
+        w(f"|--------|----------|----------|----------|----------|--------|---------|--------|--------|--------|---------|------------|")
         for d in detailed[:30]:
             m = d.metrics
-            bh = bh_benchmarks.get(d.symbol, {})
-            bh_r = bh.get("ret_pct", 0)
-            w(f"| {d.symbol} | {d.strategy} | {m['ret_pct']:+.1f}% | {m['ann_ret']:+.1f}% | "
+            w(f"| {d.symbol} | {d.strategy} | {d.equity.index[0]:%Y-%m-%d}→{d.equity.index[-1]:%Y-%m-%d} | "
+              f"{m['ret_pct']:+.1f}% | {m['ann_ret']:+.1f}% | "
               f"{m['sharpe']:+.2f} | {m['sortino']:+.2f} | {m['max_dd']:.1f}% | "
-              f"{m['calmar']:.2f} | {d.n_trades} | {bh_r:+.1f}% |")
+              f"{m['calmar']:.2f} | {d.n_trades} | {m['bh_ret_pct']:+.1f}% | {m['bh_sharpe']:+.2f} |")
         w(f"")
     else:
         w(f"No detailed results (no strategies passed filters).")
         w(f"")
 
     # --- Phase 4: Portfolio ---
-    w(f"## Phase 4: Multi-Asset Portfolio Construction")
+    w(f"## Phase 4: Walk-Forward Multi-Asset Portfolio")
     w(f"")
     if portfolios:
+        p0 = portfolios[0]
+        w(f"Sleeves aligned on shared timestamps. At each rebalance the strategy per asset "
+          f"(best trailing OOS Sharpe) and the weights use earlier OOS data only; "
+          f"evaluation {p0.equity.index[0]:%Y-%m-%d}→{p0.equity.index[-1]:%Y-%m-%d}. "
+          f"Candidates were gated in Phase 2 on statistics spanning the whole OOS period, "
+          f"so some selection bias remains.")
+        w(f"")
         w(f"| Portfolio | Ann. Return | Sharpe | Sortino | Max DD | Vol | Calmar |")
         w(f"|-----------|------------|--------|---------|--------|-----|--------|")
         for p in portfolios:
@@ -682,26 +903,34 @@ def phase6_report(
               f"{m['sortino']:+.2f} | {m['max_dd']:.1f}% | {m['vol']:.1f}% | {m['calmar']:.2f} |")
         w(f"")
 
-        # Print allocations
         for p in portfolios:
-            w(f"### {p.name} Allocation")
+            syms = sorted(p.weights.keys())
+            w(f"### {p.name} Rebalances")
             w(f"")
-            w(f"| Asset | Weight | Strategy |")
-            w(f"|-------|--------|----------|")
-            for sym in sorted(p.weights.keys()):
-                w(f"| {sym} | {p.weights[sym]:.1%} | {p.strategy_map.get(sym, '-')} |")
+            w(f"| Date | " + " | ".join(syms) + " |")
+            w(f"|------|" + "|".join("------" for _ in syms) + "|")
+            for rb in p.rebalances:
+                w(f"| {rb['date']:%Y-%m-%d} | " + " | ".join(
+                    f"{rb['weights'][s]:.1%} {rb['strategies'][s]}" for s in syms) + " |")
             w(f"")
     else:
-        w(f"Portfolio construction skipped (insufficient assets).")
+        w(f"Portfolio construction skipped (fewer than two assets with OOS sleeves).")
         w(f"")
 
     # --- Phase 5: Cost Sensitivity ---
-    w(f"## Phase 5: Cost Sensitivity & Regime Stability")
+    w(f"## Phase 5: Cost Sensitivity & Regime Stability (out-of-sample)")
     w(f"")
-    if cost_sensitivity:
+    if cost_sensitivity.get("strategies"):
+        w(f"| Scenario | Cost scale | Kernel commission/side | Slippage (buy/sell) | Funding/bar | Stop slippage |")
+        w(f"|----------|-----------|------------------------|---------------------|-------------|---------------|")
+        for name, kcs in cost_sensitivity["scenarios"].items():
+            w(f"| {name} | x{COST_SCENARIO_SCALES[name]:.1f} | {kcs['cm_per_side']*100:.3f}% | "
+              f"{kcs['slip_buy_bps']:.2f}/{kcs['slip_sell_bps']:.2f} bps | "
+              f"{kcs['funding_per_bar']:.2e} | {kcs['stop_slip']*100:.2f}% |")
+        w(f"")
         w(f"| Asset | Strategy | Opt. Sharpe | Base Sharpe | Pess. Sharpe | H1 Sharpe | H2 Sharpe | Stable? |")
         w(f"|-------|----------|-----------|------------|-------------|-----------|-----------|---------|")
-        for key, info in cost_sensitivity.items():
+        for key, info in cost_sensitivity["strategies"].items():
             opt = info.get("optimistic", {})
             base = info.get("base", {})
             pess = info.get("pessimistic", {})
@@ -721,7 +950,7 @@ def phase6_report(
         w(f"")
 
     # --- Per-Asset Best Strategy Summary ---
-    w(f"## Per-Asset Best Strategy Summary")
+    w(f"## Per-Asset Best Strategy Summary{' (RELAXED candidates)' if selection.relaxed else ''}")
     w(f"")
     best_per_sym: Dict[str, SelectedStrategy] = {}
     for s in selected:
@@ -750,22 +979,27 @@ def phase6_report(
     w(f"## Methodology")
     w(f"")
     w(f"### Anti-Overfitting Framework")
-    w(f"1. **Walk-Forward Validation**: 6 overlapping windows (30/40/50% → 80/90/100%)")
+    w(f"1. **Walk-Forward Validation**: {len(DEFAULT_WF_WINDOWS)} expanding windows "
+      f"(train to 30/40/50% → 80/90/100%)")
     w(f"   - Parameter optimization ONLY in training window")
     w(f"   - Validation gate rejects train/OOS divergence")
-    w(f"   - 5-bar embargo between windows")
+    w(f"   - {DEFAULT_EMBARGO}-bar embargo between train and validation")
     w(f"2. **Monte Carlo Perturbation**: Add Gaussian noise (σ=0.2%) to OHLC, test stability")
     w(f"3. **OHLC Shuffle**: Randomize O/H/L/C roles within each bar")
     w(f"4. **Block Bootstrap**: Resample contiguous 20-bar blocks with replacement")
     w(f"5. **Deflated Sharpe Ratio**: Bailey & Lopez de Prado (2014) correction for multiple testing")
-    w(f"6. **Cost Sensitivity**: Test across optimistic/base/pessimistic cost regimes")
-    w(f"7. **Regime Stability**: Compare first-half vs second-half performance")
+    w(f"6. **Out-of-Sample Reporting**: Phases 3-5 use only stitched walk-forward test windows")
+    w(f"7. **Cost Sensitivity**: Every cost component at 0.5x / 1x / 2x of base")
+    w(f"8. **Regime Stability**: Compare first-half vs second-half of the OOS period")
     w(f"")
     w(f"### Execution Model")
     w(f"- **Fill Mode**: next_open (signal at bar t, fill at bar t+1 open)")
-    w(f"- **Commission**: Blended maker/taker (VIP0: 2bps maker, 5bps taker, 30% maker ratio)")
-    w(f"- **Slippage**: {config.slippage_bps_buy:.1f}bps leverage-scaled")
-    w(f"- **Funding**: {config.daily_funding_rate*100:.2f}%/day (3 settlements/day, Binance model)")
+    w(f"- **Commission**: {kc['cm_per_side']*100:.3f}% per side "
+      f"(maker {config.commission_pct_maker*1e4:.1f}bps / taker {config.commission_pct_taker*1e4:.1f}bps, "
+      f"maker_ratio={config.maker_ratio:.0%})")
+    w(f"- **Slippage**: {config.slippage_bps_buy:.1f}bps × sqrt(leverage)")
+    w(f"- **Funding**: {config.daily_funding_rate*100:.3f}%/day charged every bar on notional, "
+      f"long and short alike")
     w(f"- **Stop-Loss**: {config.stop_loss_pct if config.stop_loss_pct else 'None'}")
     w(f"")
     w(f"### Disclaimers")
@@ -778,7 +1012,9 @@ def phase6_report(
     # --- Paper Trading Recommendations ---
     w(f"## Paper Trading Recommendations")
     w(f"")
-    if best_per_sym:
+    if selection.relaxed:
+        w(f"None: in RELAXED mode no strategy passed the statistical filters.")
+    elif best_per_sym:
         w(f"Based on the backtest results, the following strategies are recommended for paper trading:")
         w(f"")
         w(f"```bash")
@@ -812,13 +1048,18 @@ def phase6_report(
     # Also write structured JSON
     json_data = {
         "timestamp": ts,
+        "selection_mode": selection.mode,
+        "selection_filters": selection.filters,
         "config": {
             "leverage": config.leverage,
             "interval": config.interval,
             "stop_loss_pct": config.stop_loss_pct,
             "commission_buy": config.effective_commission_pct_buy,
+            "commission_sell": config.effective_commission_pct_sell,
+            "maker_ratio": config.maker_ratio,
             "slippage_bps": config.slippage_bps_buy,
             "funding_rate": config.daily_funding_rate,
+            "kernel_costs": kc,
         },
         "scan_stats": {
             "total_combos": scan_result.total_combos,
@@ -834,11 +1075,22 @@ def phase6_report(
             }
             for s in selected[:40]
         ],
+        "oos_detailed": [
+            {"symbol": d.symbol, "strategy": d.strategy,
+             "oos_start": d.equity.index[0], "oos_end": d.equity.index[-1],
+             "metrics": d.metrics,
+             "window_params": [list(f.params) if f.params else None for f in d.windows],
+             "window_gated": [f.gated for f in d.windows]}
+            for d in detailed
+        ],
         "portfolios": [
             {"name": p.name, "metrics": p.metrics,
-             "weights": p.weights, "strategy_map": p.strategy_map}
+             "weights": p.weights, "strategy_map": p.strategy_map,
+             "evaluation_start": p.equity.index[0], "evaluation_end": p.equity.index[-1],
+             "rebalances": p.rebalances}
             for p in portfolios
         ],
+        "cost_scenarios": cost_sensitivity.get("scenarios", {}),
         "buy_and_hold": bh_benchmarks,
         "best_per_symbol": {
             sym: {"strategy": s.strategy, "sharpe": s.sharpe, "ann_ret": s.ann_ret,
@@ -858,17 +1110,21 @@ def phase6_report(
 #  Main Pipeline
 # ===========================================================================
 
-def main():
+def main(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(description="Comprehensive Backtest Pipeline")
     parser.add_argument("--fast", action="store_true", help="Fast mode (fewer MC/bootstrap paths)")
     parser.add_argument("--leverage", type=float, default=1.0, help="Leverage (default: 1.0)")
     parser.add_argument("--interval", default="4h", help="Bar interval (default: 4h)")
-    args = parser.parse_args()
+    parser.add_argument("--allow-relaxed", action="store_true",
+                        help=f"If nothing passes the Phase 2 filters, continue with {RELAXED_FILTERS} "
+                             f"candidates instead of stopping; all outputs are labelled RELAXED")
+    args = parser.parse_args(argv)
 
     t_start = time.time()
     logger.info("=" * 60)
     logger.info("COMPREHENSIVE BACKTEST PIPELINE")
-    logger.info(f"  Mode: {'FAST' if args.fast else 'FULL'}")
+    logger.info(f"  Mode: {'FAST' if args.fast else 'FULL'}"
+                f"{' | relaxed selection allowed' if args.allow_relaxed else ''}")
     logger.info(f"  Leverage: {args.leverage}x | Interval: {args.interval}")
     logger.info("=" * 60)
 
@@ -876,6 +1132,7 @@ def main():
     logger.info("Loading data...")
     dfs = {}
     data_arrays = {}
+    dates: Dict[str, pd.DatetimeIndex] = {}
     data_subdir = DATA_4H if args.interval == "4h" else os.path.join(DATA_DIR, args.interval)
 
     for sym in CRYPTO_SYMBOLS:
@@ -892,11 +1149,11 @@ def main():
             continue
         dfs[sym] = df
         data_arrays[sym] = df_to_arrays(df)
+        dates[sym] = pd.DatetimeIndex(df["date"])
         logger.info(f"  {sym}: {len(df):,} bars loaded")
 
     if not dfs:
-        logger.error("No data loaded. Exiting.")
-        return
+        raise SystemExit(f"No data loaded from {data_subdir}. Exiting.")
 
     # --- Config ---
     sl = safe_stop_loss(args.leverage)
@@ -919,16 +1176,17 @@ def main():
     scan_result = phase1_robust_scan(data_arrays, config, fast=args.fast)
     gc.collect()
 
-    selected = phase2_select(scan_result)
+    selection = phase2_select(scan_result, allow_relaxed=args.allow_relaxed)
+    require_selection(selection)
     gc.collect()
 
-    detailed = phase3_detailed(selected, data_arrays, config)
+    detailed = phase3_detailed(selection.strategies, data_arrays, dates, config)
     gc.collect()
 
-    portfolios = phase4_portfolio(detailed, data_arrays, bpy)
+    portfolios = phase4_portfolio(detailed, bpy)
     gc.collect()
 
-    cost_sensitivity = phase5_cost_sensitivity(selected, data_arrays, config)
+    cost_sensitivity = phase5_cost_sensitivity(detailed, data_arrays, dates, config)
     gc.collect()
 
     elapsed = time.time() - t_start
@@ -936,7 +1194,7 @@ def main():
     report_path = phase6_report(
         audit=audit,
         scan_result=scan_result,
-        selected=selected,
+        selection=selection,
         detailed=detailed,
         portfolios=portfolios,
         cost_sensitivity=cost_sensitivity,
@@ -946,7 +1204,8 @@ def main():
     )
 
     logger.info("=" * 60)
-    logger.info(f"PIPELINE COMPLETE in {elapsed:.0f}s")
+    logger.info(f"PIPELINE COMPLETE in {elapsed:.0f}s"
+                f"{' — ' + RELAXED_LABEL if selection.relaxed else ''}")
     logger.info(f"Report: {report_path}")
     logger.info("=" * 60)
 

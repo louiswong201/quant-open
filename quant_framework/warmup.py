@@ -114,9 +114,7 @@ def _do_warmup(verbose: bool = True) -> None:
     c, o, h, l = _make_tiny_data()
     config = BacktestConfig.crypto()
     costs = config_to_kernel_costs(config)
-    sb, ss, cm = costs["sb"], costs["ss"], costs["cm"]
-    lev, dc = costs["lev"], costs["dc"]
-    sl, pfrac, sl_slip = costs["sl"], costs["pfrac"], costs["sl_slip"]
+    kw = {k: costs[k] for k in ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")}
 
     total = len(KERNEL_NAMES)
     t0 = time.perf_counter()
@@ -129,9 +127,9 @@ def _do_warmup(verbose: bool = True) -> None:
         if verbose:
             sys.stdout.write(f"\r  [{i}/{total}] Compiling {name:<14} ...")
             sys.stdout.flush()
-        eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        eval_kernel_detailed(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
-        eval_kernel_position(name, params, c, o, h, l, sb, ss, cm, lev, dc, sl, pfrac, sl_slip)
+        eval_kernel(name, params, c, o, h, l, **kw)
+        eval_kernel_detailed(name, params, c, o, h, l, **kw)
+        eval_kernel_position(name, params, c, o, h, l, **kw)
 
     if verbose:
         sys.stdout.write(f"\r  [{total}/{total}] Compiling scan_all_kernels ...\n")

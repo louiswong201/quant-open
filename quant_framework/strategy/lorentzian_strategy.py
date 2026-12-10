@@ -312,19 +312,22 @@ class LorentzianClassificationStrategy(BaseStrategy):
         return features
 
     def _compute_labels(self, close: np.ndarray) -> np.ndarray:
-        """标签: 过去 lookback_bars 内价格涨/跌 (纯历史，无前瞻偏差)。
+        """标签: 之后 lookback_bars 根 bar 的涨/跌 (KNN 预测的目标)。
 
-        +1 = 上涨 (close[i] > close[i - lookback_bars])
+        +1 = 上涨 (close[i + lookback_bars] > close[i])
         -1 = 下跌
-         0 = 不确定 / 前 lookback_bars 根 bar 无足够历史
+         0 = 不确定 / 最后 lookback_bars 根 bar 的结果尚未发生
+
+        labels[j] 依赖 close[j + lookback_bars]：在 bar i 只有 j <= i - lookback_bars
+        的标签已知，训练窗口必须在此截止 (见 _classify_and_signal)。
         """
         n = len(close)
         labels = np.zeros(n, dtype=np.int8)
         if n > self.lookback_bars:
-            current = close[self.lookback_bars:]
-            past = close[:n - self.lookback_bars]
-            labels[self.lookback_bars:] = np.where(
-                current > past, 1, np.where(current < past, -1, 0)
+            future = close[self.lookback_bars:]
+            current = close[:n - self.lookback_bars]
+            labels[:n - self.lookback_bars] = np.where(
+                future > current, 1, np.where(future < current, -1, 0)
             ).astype(np.int8)
         return labels
 
@@ -370,9 +373,12 @@ class LorentzianClassificationStrategy(BaseStrategy):
     def _check_filters(
         self,
         close: np.ndarray, high: np.ndarray, low: np.ndarray,
-        i: int, prediction: int,
+        i: int, prediction: int, adx_val: float = np.nan,
     ) -> int:
         """内核过滤器: EMA/SMA 趋势确认 + ADX 盘整过滤。"""
+        if adx_val < self.adx_threshold:
+            return 0
+
         price = close[i]
 
         if self.use_ema_filter and i >= self.ema_period:
@@ -493,13 +499,13 @@ class LorentzianClassificationStrategy(BaseStrategy):
         if np.any(np.isnan(query)):
             return {"action": "hold"}
 
-        train_end = max(0, i - self.lookback_bars)
+        train_end = max(0, i - self.lookback_bars + 1)
         train_start = max(0, train_end - self.train_window)
         if train_end - train_start < self.n_neighbors * 2:
             return {"action": "hold"}
 
         prediction = self._lorentzian_knn(features, labels, query, train_start, train_end)
-        prediction = self._check_filters(c, h, l, i, prediction)
+        prediction = self._check_filters(c, h, l, i, prediction, adx_val=float(query[3]))
 
         # ATR 动态止损检查
         atr = _atr_1d(h, l, c, self.atr_period)
