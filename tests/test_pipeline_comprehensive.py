@@ -129,19 +129,29 @@ def _selected(symbol="TEST", strategy="MA", params=(5, 20)):
     )
 
 
-def test_phase3_reports_only_stitched_test_windows():
+def _window_split(eval_start_frac=cb.DEFAULT_EVAL_START_FRAC):
+    return cb.split_selection_eval_windows(eval_start_frac=eval_start_frac)
+
+
+def test_phase3_reports_only_evaluation_test_windows():
     df = _ohlcv_df()
     n = len(df)
     dates = pd.DatetimeIndex(df["date"])
     cfg = BacktestConfig.crypto(stop_loss_pct=0.4, interval="4h")
-    (res,) = cb.phase3_detailed([_selected()], {"TEST": _arrays(df)}, {"TEST": dates}, cfg)
-    first_test = int(n * cb.DEFAULT_WF_WINDOWS[0][1])
-    assert res.equity.index[0] == dates[first_test]
-    assert res.equity.index.equals(dates[first_test:])
-    assert len(res.windows) == len(cb.DEFAULT_WF_WINDOWS)
+    split = _window_split()
+    (res,) = cb.phase3_detailed(
+        [_selected()], {"TEST": _arrays(df)}, {"TEST": dates}, cfg, window_split=split,
+    )
+    first_eval_test = int(n * split.evaluation_windows[0][1])
+    assert res.equity.index[0] == dates[first_eval_test]
+    # Stitched evaluation tests cover [first_eval_test, n).
+    assert res.equity.index[-1] == dates[-1]
+    assert len(res.windows) == len(split.evaluation_windows)
+    # Must not include any selection-span bar.
+    assert res.equity.index[0] >= dates[int(n * split.eval_start_frac)]
 
 
-def test_phase3_fits_each_window_on_its_training_slice_only(monkeypatch):
+def test_phase3_fits_each_eval_window_on_its_training_slice_only(monkeypatch):
     df = _ohlcv_df()
     n = len(df)
     calls = []
@@ -153,8 +163,32 @@ def test_phase3_fits_each_window_on_its_training_slice_only(monkeypatch):
 
     monkeypatch.setattr(cb, "scan_all_kernels", spy)
     cfg = BacktestConfig.crypto(stop_loss_pct=0.4, interval="4h")
-    cb.phase3_detailed([_selected()], {"TEST": _arrays(df)}, {"TEST": pd.DatetimeIndex(df["date"])}, cfg)
-    assert calls == [int(n * tr) for tr, _va, _te in cb.DEFAULT_WF_WINDOWS]
+    split = _window_split()
+    cb.phase3_detailed(
+        [_selected()], {"TEST": _arrays(df)}, {"TEST": pd.DatetimeIndex(df["date"])},
+        cfg, window_split=split,
+    )
+    assert calls == [int(n * tr) for tr, _va, _te in split.evaluation_windows]
+    # Training slices for evaluation start at/after the cut.
+    assert all(c >= int(n * split.eval_start_frac) for c in calls)
+
+
+def test_phase3_selection_and_eval_equity_do_not_overlap():
+    df = _ohlcv_df(n=1200)
+    n = len(df)
+    dates = pd.DatetimeIndex(df["date"])
+    cfg = BacktestConfig.crypto(stop_loss_pct=0.4, interval="4h")
+    split = _window_split()
+    # Selection-span stitch (what Phase 1/2 see).
+    sel_splits = cb.wf_splits(n, windows=list(split.selection_windows))
+    sel_fits = cb.wf_fit("MA", _arrays(df), cfg, sel_splits)
+    sel_eq, _ = cb.wf_oos_equity(
+        "MA", sel_fits, _arrays(df), dates, cfg, sel_splits,
+    )
+    (eval_res,) = cb.phase3_detailed(
+        [_selected()], {"TEST": _arrays(df)}, {"TEST": dates}, cfg, window_split=split,
+    )
+    assert sel_eq.index[-1] < eval_res.equity.index[0]
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +241,47 @@ def test_phase4_weights_use_only_earlier_blocks():
 
 def test_phase4_evaluates_after_the_first_block():
     sleeves = _sleeves()
-    (ew, iv, erc) = cb.phase4_portfolio(sleeves, 2190.0)
-    first_eval = sleeves[0].equity.index[len(sleeves[0].equity) // len(cb.DEFAULT_WF_WINDOWS)]
+    n_blocks = max(2, len(_window_split().evaluation_windows))
+    (ew, iv, erc) = cb.phase4_portfolio(sleeves, 2190.0, n_blocks=n_blocks)
+    first_eval = sleeves[0].equity.index[len(sleeves[0].equity) // n_blocks]
     assert ew.equity.index[1] == first_eval
     assert [rb["date"] for rb in erc.rebalances][0] == first_eval
     assert erc.weights["AAA"] > erc.weights["BBB"] > erc.weights["CCC"]
+
+
+def test_main_uses_selection_windows_only_for_phase1(monkeypatch, tmp_path):
+    """Phase 1 must not receive evaluation windows (no peeking)."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _ohlcv_df().to_csv(data_dir / "BTC_4h.csv", index=False)
+    captured = {}
+
+    def fake_scan(data, config, window_split, fast=False):
+        captured["windows"] = list(window_split.selection_windows)
+        captured["eval"] = list(window_split.evaluation_windows)
+        captured["role_frac"] = window_split.eval_start_frac
+        return RobustScanResult(
+            per_symbol={"BTC": {"MA": _info(1.0)}},
+            total_combos=1,
+            role="selection",
+            wf_windows=tuple(window_split.selection_windows),
+            eval_start_frac=window_split.eval_start_frac,
+        )
+
+    monkeypatch.setattr(cb, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cb, "DATA_4H", str(data_dir))
+    monkeypatch.setattr(cb, "REPORT_DIR", str(tmp_path / "reports"))
+    monkeypatch.setattr(cb, "CRYPTO_SYMBOLS", ["BTC"])
+    monkeypatch.setattr(cb, "phase1_robust_scan", fake_scan)
+    monkeypatch.setattr(cb, "selection_span_pbo", lambda *a, **k: {})
+    monkeypatch.setattr(sys, "argv", ["comprehensive_backtest.py", "--fast", "--skip-pbo"])
+    cb.main()
+    split = _window_split()
+    assert captured["windows"] == list(split.selection_windows)
+    assert captured["eval"] == list(split.evaluation_windows)
+    payload = __import__("json").loads(next((tmp_path / "reports").glob("*.json")).read_text())
+    assert payload["window_split"]["eval_start_frac"] == split.eval_start_frac
+    assert payload["scan_stats"]["role"] == "selection"
 
 
 def test_phase4_aligns_sleeves_by_timestamp():

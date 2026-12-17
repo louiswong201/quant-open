@@ -27,8 +27,10 @@ Data flow per walk-forward window:
          ↑ NEVER sees val/test data
 
 Public API:
+    split_selection_eval_windows(...)           -> SelectionEvalSplit
     run_robust_scan(symbols, data, config, ...) -> RobustScanResult
     run_cpcv_scan(symbols, data, config, ...)   -> CPCVResult
+    truncate_data_to_frac(data, end_frac)       -> truncated OHLC dict
 """
 
 from __future__ import annotations
@@ -91,6 +93,117 @@ COMPACT_WF_WINDOWS = [
     (0.70, 0.85, 1.00),
 ]
 DEFAULT_EMBARGO = 5
+# Fraction of the bar index where selection OOS ends and the nested final-eval
+# holdout begins.  With DEFAULT_WF_WINDOWS this keeps the first three windows
+# for selection (test ends ≤ 0.70) and the last two for scoring (train starts
+# ≥ 0.70), leaving [0.70, 0.80) as a purge / validation buffer.
+DEFAULT_EVAL_START_FRAC = 0.70
+
+
+@dataclass(frozen=True)
+class SelectionEvalSplit:
+    """Partition of walk-forward windows into selection vs final-eval spans.
+
+    * Selection windows have ``te_pct <= eval_start_frac`` (test ends on or
+      before the cut).  Phase-2 gates (Sharpe / DSR / MC) may only use these.
+    * Evaluation windows have ``tr_pct >= eval_start_frac`` (training starts
+      on or after the cut).  Phase 3–5 final scores may only use these.
+    * Their test intervals therefore do not overlap; with the default cut the
+      band ``[eval_start_frac, first_eval_test_start)`` is a nested holdout
+      buffer (validation / purge), not a scored test span.
+    """
+    selection_windows: Tuple[Tuple[float, float, float], ...]
+    evaluation_windows: Tuple[Tuple[float, float, float], ...]
+    eval_start_frac: float
+    embargo: int
+
+    @property
+    def selection_end_frac(self) -> float:
+        return max(w[2] for w in self.selection_windows)
+
+    @property
+    def evaluation_test_start_frac(self) -> float:
+        # Middle component of (tr, va, te) is the test-start / val-end fraction.
+        return min(w[1] for w in self.evaluation_windows)
+
+    def bar_cut(self, n_bars: int) -> int:
+        """First bar index of the evaluation span (selection ends just before)."""
+        return int(n_bars * self.eval_start_frac)
+
+
+def split_selection_eval_windows(
+    windows: Optional[List[Tuple[float, float, float]]] = None,
+    eval_start_frac: float = DEFAULT_EVAL_START_FRAC,
+    *,
+    embargo: int = DEFAULT_EMBARGO,
+    fail_closed: bool = True,
+) -> SelectionEvalSplit:
+    """Split walk-forward windows into selection vs untouched evaluation sets.
+
+    Fail-closed by default: raises ``ValueError`` when either side is empty or
+    when any selection test interval overlaps an evaluation test interval.
+    """
+    if not 0.0 < eval_start_frac < 1.0:
+        raise ValueError(f"eval_start_frac must be in (0, 1), got {eval_start_frac}")
+    src = list(windows) if windows is not None else list(DEFAULT_WF_WINDOWS)
+    if not src:
+        raise ValueError("windows must be non-empty")
+
+    selection = tuple(w for w in src if w[2] <= eval_start_frac + 1e-12)
+    evaluation = tuple(w for w in src if w[0] >= eval_start_frac - 1e-12)
+
+    if fail_closed and not selection:
+        raise ValueError(
+            f"No selection windows with te_pct <= {eval_start_frac}; "
+            f"refusing to select strategies on an empty holdout."
+        )
+    if fail_closed and not evaluation:
+        raise ValueError(
+            f"No evaluation windows with tr_pct >= {eval_start_frac}; "
+            f"refusing to score on an empty untouched holdout."
+        )
+
+    # Test interval for (tr, va, te) is [va, te) in fraction space.
+    for sw in selection:
+        for ew in evaluation:
+            s0, s1 = sw[1], sw[2]
+            e0, e1 = ew[1], ew[2]
+            if s0 < e1 - 1e-12 and e0 < s1 - 1e-12:
+                raise ValueError(
+                    f"selection test [{s0}, {s1}) overlaps evaluation test "
+                    f"[{e0}, {e1}) at eval_start_frac={eval_start_frac}"
+                )
+
+    return SelectionEvalSplit(
+        selection_windows=selection,
+        evaluation_windows=evaluation,
+        eval_start_frac=float(eval_start_frac),
+        embargo=int(embargo),
+    )
+
+
+def truncate_data_to_frac(
+    data: Dict[str, Dict[str, np.ndarray]],
+    end_frac: float,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Slice every symbol's OHLC arrays to ``[:int(n * end_frac)]``.
+
+    Used so CPCV / nested scans that select strategies never observe the
+    final evaluation holdout.  Fail-closed on empty or too-short slices.
+    """
+    if not 0.0 < end_frac <= 1.0:
+        raise ValueError(f"end_frac must be in (0, 1], got {end_frac}")
+    out: Dict[str, Dict[str, np.ndarray]] = {}
+    for sym, D in data.items():
+        n = len(D["c"])
+        end = int(n * end_frac)
+        if end < 50:
+            raise ValueError(
+                f"{sym}: selection span has only {end} bars "
+                f"(n={n}, end_frac={end_frac}); need >= 50"
+            )
+        out[sym] = {k: np.ascontiguousarray(v[:end]) for k, v in D.items()}
+    return out
 
 # =====================================================================
 #  Monte Carlo / perturbation helpers
@@ -346,6 +459,11 @@ class RobustScanResult:
     per_symbol: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     total_combos: int = 0
     elapsed_seconds: float = 0.0
+    # Which walk-forward windows produced these metrics.  ``role="selection"``
+    # means the numbers must not be treated as final untouched OOS scores.
+    wf_windows: Tuple[Tuple[float, float, float], ...] = ()
+    role: str = "full"  # "selection" | "evaluation" | "full"
+    eval_start_frac: Optional[float] = None
 
     def best_per_symbol(self) -> Dict[str, dict]:
         out = {}
@@ -700,6 +818,8 @@ def run_robust_scan(
     bootstrap_block: int = 20,
     n_robustness_threads: Optional[int] = None,
     parallel_symbols: Optional[str] = None,
+    role: str = "full",
+    eval_start_frac: Optional[float] = None,
 ) -> RobustScanResult:
     """
     The correct way to search for optimal parameters with anti-overfitting.
@@ -714,6 +834,9 @@ def run_robust_scan(
         param_grids: Custom parameter grids per strategy.
         strategies: subset of KERNEL_NAMES (default: all 18).
         wf_windows: walk-forward train/val/test fraction triples.
+            Pass ``SelectionEvalSplit.selection_windows`` when this scan
+            feeds Phase-2 selection so metrics never cover the final
+            evaluation holdout (see :func:`split_selection_eval_windows`).
         embargo: purge gap in bars between train/val/test.
         n_mc_paths: Monte Carlo perturbation paths (on OOS only).
         mc_noise_std: noise standard deviation for MC perturbation.
@@ -726,6 +849,10 @@ def run_robust_scan(
                           ``"process"``.  When ``"auto"``, process-level
                           symbol parallelism is enabled when symbols >=
                           CPU cores.
+        role: ``"selection"`` / ``"evaluation"`` / ``"full"`` — recorded on
+            the result so callers cannot confuse selection metrics with
+            final scores.
+        eval_start_frac: optional cut recorded alongside ``role``.
 
     Returns:
         RobustScanResult with per-symbol, per-strategy results.
@@ -733,8 +860,13 @@ def run_robust_scan(
     import time
     from concurrent.futures import ProcessPoolExecutor as _PPE
 
+    if role not in ("full", "selection", "evaluation"):
+        raise ValueError(f"role must be full|selection|evaluation, got {role!r}")
+
     strat_names = strategies or KERNEL_NAMES
-    windows = wf_windows or DEFAULT_WF_WINDOWS
+    windows = list(wf_windows) if wf_windows is not None else list(DEFAULT_WF_WINDOWS)
+    if not windows:
+        raise ValueError("wf_windows must be non-empty (fail-closed)")
     costs = config_to_kernel_costs(config)
 
     _tc = optimal_thread_config()
@@ -830,6 +962,9 @@ def run_robust_scan(
 
     result.total_combos = total_combos
     result.elapsed_seconds = time.time() - t0
+    result.wf_windows = tuple(windows)
+    result.role = role
+    result.eval_start_frac = eval_start_frac
     return result
 
 
@@ -945,12 +1080,14 @@ def run_cpcv_scan(
     n_mc_paths: int = 10,
     mc_noise_std: float = 0.002,
     n_robustness_threads: Optional[int] = None,
+    end_frac: Optional[float] = None,
 ) -> CPCVResult:
     """Combinatorial Purged Cross-Validation scan.
 
-    Uses *all* data in both train and test roles across C(n_groups,
-    n_test_groups) splits.  Per-strategy OOS returns are averaged over
-    all splits, giving a far more reliable performance estimate.
+    Uses *all* (optionally truncated) data in both train and test roles
+    across C(n_groups, n_test_groups) splits.  Per-strategy OOS returns are
+    averaged over all splits, giving a far more reliable performance
+    estimate.
 
     Training ranges are joined without price jumps at the junctions (see
     :func:`_concat_ohlc_continuous`). Each contiguous test block is
@@ -981,11 +1118,18 @@ def run_cpcv_scan(
         n_mc_paths:     MC paths on OOS per split (lightweight sanity check).
         mc_noise_std:   Noise std for MC perturbation.
         n_robustness_threads: threads for parallel MC checks.
+        end_frac:       If set, truncate every series to ``[:int(n*end_frac)]``
+            before forming groups so CPCV selection never observes a later
+            evaluation holdout (pair with
+            :func:`split_selection_eval_windows`).
 
     Returns:
         CPCVResult with per-strategy averaged OOS metrics.
     """
     import time
+
+    if end_frac is not None:
+        data = truncate_data_to_frac(data, end_frac)
 
     strat_names = strategies or KERNEL_NAMES
     costs = config_to_kernel_costs(config)
