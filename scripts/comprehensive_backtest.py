@@ -6,16 +6,22 @@ Comprehensive Backtest Pipeline — World-Class Quantitative Research
 7-Phase institutional-grade backtest with full anti-overfitting validation.
 
 Phase 0: Data Quality Audit
-Phase 1: Full Robust Walk-Forward Scan (18 strategies × 9 assets)
+Phase 1: Robust Walk-Forward Scan on the *selection* windows only
 Phase 2: Strategy Selection & Statistical Significance Filtering (fails closed)
-Phase 3: Out-of-Sample Equity of Top Strategies (stitched walk-forward test windows)
-Phase 4: Walk-Forward Multi-Asset Portfolio (EW / IV / ERC)
-Phase 5: Cost Sensitivity & Regime Analysis (out-of-sample)
-Phase 6: Report Generation
+Phase 3: Final-eval equity on *untouched* evaluation windows only
+Phase 4: Walk-Forward Multi-Asset Portfolio (EW / IV / ERC) on eval sleeves
+Phase 5: Cost Sensitivity & Regime Analysis (evaluation span)
+Phase 6: Report Generation (includes per-symbol selection-span PBO)
 
-Every number from Phase 3 on is out-of-sample: parameters are re-fitted on
-each walk-forward training window and only the following test window is
-scored.  If nothing passes the Phase 2 filters the pipeline stops; pass
+Selection vs evaluation are hard-separated by
+``split_selection_eval_windows`` (default cut at 70% of the bar index):
+
+* Phase 1–2 may only use windows whose test ends at or before the cut.
+* Phase 3–5 may only score windows whose training starts at or after the cut.
+* Their test intervals do not overlap; the band between them is a nested
+  purge / validation buffer.
+
+If nothing passes the Phase 2 filters the pipeline stops; pass
 ``--allow-relaxed`` to continue with weaker candidates, labelled RELAXED in
 the log, the report and the JSON.
 
@@ -64,9 +70,16 @@ from quant_framework.backtest.portfolio_construction import (
 )
 from quant_framework.backtest.robust_scan import (
     DEFAULT_EMBARGO,
+    DEFAULT_EVAL_START_FRAC,
     DEFAULT_WF_WINDOWS,
+    SelectionEvalSplit,
     run_robust_scan,
+    split_selection_eval_windows,
     RobustScanResult,
+)
+from quant_framework.research.validation import (
+    PBOResult,
+    probability_of_backtest_overfitting,
 )
 from quant_framework.analysis.performance import (
     total_return,
@@ -196,14 +209,23 @@ def phase0_data_audit(dfs: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
 def phase1_robust_scan(
     data: Dict[str, Dict[str, np.ndarray]],
     config: BacktestConfig,
+    window_split: SelectionEvalSplit,
     fast: bool = False,
 ) -> RobustScanResult:
-    """Run 11-layer anti-overfitting robust scan on all assets × strategies."""
+    """Run anti-overfitting scan on *selection* windows only.
+
+    Final-eval windows are withheld: Sharpe / DSR / MC gates in Phase 2 never
+    observe the span later used to score portfolios.
+    """
+    sel = list(window_split.selection_windows)
     logger.info("=" * 60)
-    logger.info("PHASE 1: ROBUST WALK-FORWARD SCAN")
+    logger.info("PHASE 1: ROBUST WALK-FORWARD SCAN (selection windows only)")
     logger.info(f"  Assets: {len(data)} | Strategies: {len(KERNEL_NAMES)}")
     logger.info(f"  Config: leverage={config.leverage}, SL={config.stop_loss_pct}, "
                 f"interval={config.interval}")
+    logger.info(f"  Selection windows ({len(sel)}): {sel}")
+    logger.info(f"  Eval start frac: {window_split.eval_start_frac:.2f} "
+                f"(evaluation windows withheld: {list(window_split.evaluation_windows)})")
     logger.info("=" * 60)
 
     mc_paths = 10 if fast else 30
@@ -215,14 +237,19 @@ def phase1_robust_scan(
         data=data,
         config=config,
         strategies=KERNEL_NAMES,
+        wf_windows=sel,
+        embargo=window_split.embargo,
         n_mc_paths=mc_paths,
         mc_noise_std=0.002,
         n_shuffle_paths=shuffle_paths,
         n_bootstrap_paths=boot_paths,
         bootstrap_block=20,
+        role="selection",
+        eval_start_frac=window_split.eval_start_frac,
     )
 
-    logger.info(f"  Scan complete: {result.total_combos:,} combos in {result.elapsed_seconds:.1f}s")
+    logger.info(f"  Scan complete: {result.total_combos:,} combos in {result.elapsed_seconds:.1f}s "
+                f"(role={result.role})")
     return result
 
 
@@ -486,11 +513,21 @@ def phase3_detailed(
     data: Dict[str, Dict[str, np.ndarray]],
     dates: Dict[str, pd.DatetimeIndex],
     config: BacktestConfig,
+    window_split: SelectionEvalSplit,
     top_n: int = 30,
 ) -> List[DetailedResult]:
-    """Out-of-sample equity of the top strategies: stitched walk-forward test windows."""
+    """Final-eval equity of the top strategies: evaluation windows only.
+
+    Parameters are re-fitted on each evaluation window's training slice
+    (which starts at or after ``eval_start_frac``).  Selection-span bars are
+    never included in the stitched score.
+    """
+    eval_windows = list(window_split.evaluation_windows)
     logger.info("=" * 60)
-    logger.info(f"PHASE 3: OUT-OF-SAMPLE EQUITY ANALYSIS (top {top_n}, walk-forward test windows only)")
+    logger.info(f"PHASE 3: FINAL-EVAL EQUITY (top {top_n}, evaluation windows only)")
+    logger.info(f"  Evaluation windows ({len(eval_windows)}): {eval_windows}")
+    logger.info(f"  Selection span ends at frac {window_split.selection_end_frac:.2f}; "
+                f"first scored test starts at frac {window_split.evaluation_test_start_frac:.2f}")
     logger.info("=" * 60)
 
     bpy = config.bars_per_year
@@ -498,14 +535,16 @@ def phase3_detailed(
 
     for s in selected[:top_n]:
         D = data[s.symbol]
-        splits = wf_splits(len(D["c"]))
+        splits = wf_splits(len(D["c"]), windows=eval_windows, embargo=window_split.embargo)
         fits = wf_fit(s.strategy, D, config, splits)
         eq, nt = wf_oos_equity(s.strategy, fits, D, dates[s.symbol], config, splits)
         if len(eq) < 2:
             continue
         if fits[-1].params is not None and tuple(fits[-1].params) != tuple(s.params):
-            logger.warning(f"  {s.symbol} {s.strategy}: re-fitted last-window params {fits[-1].params} "
-                           f"differ from the scan's {s.params}")
+            # Selection scan's last-window params come from the selection span;
+            # evaluation re-fits are expected to differ.
+            logger.info(f"  {s.symbol} {s.strategy}: eval last-window params {fits[-1].params} "
+                        f"(selection-span params were {s.params})")
 
         m = equity_metrics(eq.values, bpy)
         m["n_trades"] = nt
@@ -514,16 +553,87 @@ def phase3_detailed(
         m["bh_sharpe"] = bh["sharpe"]
 
         results.append(DetailedResult(
-            symbol=s.symbol, strategy=s.strategy, params=s.params,
+            symbol=s.symbol, strategy=s.strategy, params=fits[-1].params or s.params,
             metrics=m, equity=eq, n_trades=nt, windows=fits,
         ))
 
         logger.info(f"  {s.symbol:5s} {s.strategy:12s} "
-                     f"OOS {eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d} "
+                     f"EVAL {eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d} "
                      f"Ret={m['ret_pct']:+.1f}% Sharpe={m['sharpe']:+.2f} "
                      f"DD={m['max_dd']:.1f}% Trades={nt} B&H={bh['ret_pct']:+.1f}%")
 
     return results
+
+
+def selection_span_pbo(
+    data: Dict[str, Dict[str, np.ndarray]],
+    config: BacktestConfig,
+    window_split: SelectionEvalSplit,
+    strategies: Optional[List[str]] = None,
+    n_partitions: int = 8,
+) -> Dict[str, Any]:
+    """CSCV PBO per symbol on the *selection* span only (not the eval holdout).
+
+    Builds a T×N matrix of bar returns from stitched selection-window equity
+    for each kernel (best train-fit params per window), then runs
+    :func:`probability_of_backtest_overfitting`.  Failures are recorded, not
+    silently zeroed.
+    """
+    strat_names = strategies or list(KERNEL_NAMES)
+    sel_windows = list(window_split.selection_windows)
+    bpy = config.bars_per_year
+    out: Dict[str, Any] = {}
+    logger.info("=" * 60)
+    logger.info("SELECTION-SPAN PBO (CSCV; evaluation holdout excluded)")
+    logger.info("=" * 60)
+
+    for sym, D in data.items():
+        splits = wf_splits(len(D["c"]), windows=sel_windows, embargo=window_split.embargo)
+        cols = []
+        labels = []
+        n_bars = None
+        for sn in strat_names:
+            fits = wf_fit(sn, D, config, splits)
+            if all(f.gated or f.params is None for f in fits):
+                continue
+            # Dates are only needed for index alignment; use a dummy range.
+            dummy_dates = pd.DatetimeIndex(
+                pd.date_range("2000-01-01", periods=len(D["c"]), freq="h", tz="UTC")
+            )
+            eq, _nt = wf_oos_equity(sn, fits, D, dummy_dates, config, splits)
+            if len(eq) < 2 * n_partitions:
+                continue
+            rets = np.diff(eq.values) / np.maximum(eq.values[:-1], 1e-10)
+            if n_bars is None:
+                n_bars = len(rets)
+            if len(rets) != n_bars:
+                continue
+            cols.append(rets)
+            labels.append(sn)
+        if len(cols) < 2:
+            out[sym] = {"error": "need >= 2 strategy return series", "n_trials": len(cols)}
+            logger.warning(f"  {sym}: PBO skipped ({out[sym]['error']})")
+            continue
+        matrix = np.column_stack(cols)
+        try:
+            pbo: PBOResult = probability_of_backtest_overfitting(
+                matrix, n_partitions=n_partitions, ann_factor=bpy,
+            )
+        except ValueError as exc:
+            out[sym] = {"error": str(exc), "n_trials": matrix.shape[1]}
+            logger.warning(f"  {sym}: PBO failed: {exc}")
+            continue
+        out[sym] = {
+            "pbo": pbo.pbo,
+            "prob_oos_loss": pbo.prob_oos_loss,
+            "n_trials": pbo.n_trials,
+            "n_partitions": pbo.n_partitions,
+            "n_combinations": pbo.n_combinations,
+            "strategies": labels,
+        }
+        logger.info(f"  {sym}: PBO={pbo.pbo:.3f} P(OOS loss)={pbo.prob_oos_loss:.3f} "
+                    f"trials={pbo.n_trials} partitions={pbo.n_partitions}")
+    return out
 
 
 # ===========================================================================
@@ -605,10 +715,11 @@ def phase4_portfolio(
     rets = eq.pct_change().fillna(0.0).to_numpy()
     bounds = np.linspace(0, len(eq), n_blocks + 1).astype(int)
     by_symbol = {sym: [i for i, k in enumerate(keys) if k[0] == sym] for sym in symbols}
-    logger.info(f"  {len(symbols)} assets, {len(keys)} candidate sleeves, {len(eq)} common OOS bars "
+    logger.info(f"  {len(symbols)} assets, {len(keys)} candidate sleeves, {len(eq)} common EVAL bars "
                 f"({eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d}); "
                 f"evaluated from {eq.index[bounds[1]]:%Y-%m-%d}")
-    logger.info("  Note: Phase 2 gated the candidates on statistics spanning the whole OOS period.")
+    logger.info("  Candidates were gated on selection-span statistics only; "
+                "these sleeves are the untouched evaluation holdout.")
 
     portfolios = []
     for method in PORTFOLIO_METHODS:
@@ -695,15 +806,17 @@ def phase5_cost_sensitivity(
     data: Dict[str, Dict[str, np.ndarray]],
     dates: Dict[str, pd.DatetimeIndex],
     base_config: BacktestConfig,
+    window_split: SelectionEvalSplit,
     top_n: int = 10,
 ) -> Dict[str, Any]:
-    """OOS robustness to cost assumptions and across OOS halves.
+    """Evaluation-span robustness to cost assumptions and across eval halves.
 
     Each strategy keeps its Phase 3 per-window fits; only the costs of the
-    test-window evaluation change.
+    evaluation-window scoring change.
     """
+    eval_windows = list(window_split.evaluation_windows)
     logger.info("=" * 60)
-    logger.info("PHASE 5: COST SENSITIVITY & REGIME ANALYSIS (out-of-sample)")
+    logger.info("PHASE 5: COST SENSITIVITY & REGIME ANALYSIS (evaluation span)")
     logger.info("=" * 60)
 
     scenarios = cost_scenarios(base_config)
@@ -719,7 +832,7 @@ def phase5_cost_sensitivity(
         key = f"{d.symbol}_{d.strategy}"
         results[key] = {"symbol": d.symbol, "strategy": d.strategy, "params": d.params}
         D = data[d.symbol]
-        splits = wf_splits(len(D["c"]))
+        splits = wf_splits(len(D["c"]), windows=eval_windows, embargo=window_split.embargo)
 
         for scenario_name, cfg in scenarios.items():
             eq = d.equity if cfg is base_config else wf_oos_equity(
@@ -764,6 +877,8 @@ def phase6_report(
     bh_benchmarks: Dict[str, Dict[str, float]],
     config: BacktestConfig,
     elapsed: float,
+    window_split: SelectionEvalSplit,
+    selection_pbo: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate comprehensive markdown report."""
     logger.info("=" * 60)
@@ -775,6 +890,7 @@ def phase6_report(
     lines = []
     w = lines.append
     kc = describe_kernel_costs(config)
+    selection_pbo = selection_pbo or {}
 
     w(f"# Comprehensive Backtest Report")
     w(f"")
@@ -786,6 +902,12 @@ def phase6_report(
     w(f"**Generated**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     w(f"**Pipeline Duration**: {elapsed:.0f} seconds")
     w(f"**Selection Mode**: {selection.mode.upper()} ({selection.filters})")
+    w(f"**Window Split**: selection te≤{window_split.eval_start_frac:.0%} "
+      f"({len(window_split.selection_windows)} windows) → "
+      f"evaluation tr≥{window_split.eval_start_frac:.0%} "
+      f"({len(window_split.evaluation_windows)} windows); "
+      f"embargo={window_split.embargo} bars")
+    w(f"**Scan Role**: {scan_result.role} (metrics must not be read as final-eval scores)")
     w(f"**Configuration**: Leverage={config.leverage}x, Interval={config.interval}, "
       f"SL={config.stop_loss_pct}, Fill=next_open")
     w(f"**Costs**: Commission={kc['cm_per_side']*100:.3f}%/side "
@@ -800,7 +922,11 @@ def phase6_report(
     w(f"- **Assets Tested**: {len(audit)} crypto perpetual futures")
     w(f"- **Strategies Tested**: {len(KERNEL_NAMES)} (all kernel types)")
     w(f"- **Total Parameter Combinations**: {scan_result.total_combos:,}")
-    w(f"- **Walk-Forward Windows**: {len(DEFAULT_WF_WINDOWS)} expanding train/val/test splits")
+    w(f"- **Selection WF Windows**: {len(window_split.selection_windows)} "
+      f"(test ends ≤ {window_split.eval_start_frac:.0%})")
+    w(f"- **Evaluation WF Windows**: {len(window_split.evaluation_windows)} "
+      f"(train starts ≥ {window_split.eval_start_frac:.0%}; scored from "
+      f"{window_split.evaluation_test_start_frac:.0%} onward)")
     w(f"- **Robustness Layers**: Monte Carlo perturbation, OHLC shuffle, block bootstrap, Deflated Sharpe")
     if selection.relaxed:
         w(f"- **Strategies Passing All Filters**: 0 — RELAXED mode continued with "
@@ -811,9 +937,10 @@ def phase6_report(
 
     if selected:
         best = selected[0]
-        w(f"**Top {'Relaxed Candidate' if selection.relaxed else 'Strategy'}**: "
+        w(f"**Top {'Relaxed Candidate' if selection.relaxed else 'Strategy'}** "
+          f"(selection-span gates): "
           f"{best.symbol} — {best.strategy} "
-          f"(Sharpe={best.sharpe:+.2f}, Ann.Ret={best.ann_ret:+.1f}%, "
+          f"(Sel Sharpe={best.sharpe:+.2f}, Ann.Ret={best.ann_ret:+.1f}%, "
           f"Max DD={best.oos_dd:.1f}%)")
     w(f"")
 
@@ -843,12 +970,16 @@ def phase6_report(
     if selection.relaxed:
         w(f"## Phase 2: Strategy Selection — {RELAXED_LABEL}")
     else:
-        w(f"## Phase 2: Strategy Selection (Passed Statistical Filters)")
+        w(f"## Phase 2: Strategy Selection (selection-span gates only)")
+    w(f"")
+    w(f"Gates use walk-forward test windows ending at or before "
+      f"{window_split.eval_start_frac:.0%} of the sample.  The later evaluation "
+      f"holdout is not visible to these filters.")
     w(f"")
     if selected:
         w(f"**Filters Applied**: {selection.filters}")
         w(f"")
-        w(f"| Rank | Symbol | Strategy | Params | OOS Sharpe | Ann. Ret | Max DD | Trades | DSR p | MC+ % | Bootstrap |")
+        w(f"| Rank | Symbol | Strategy | Params | Sel Sharpe | Ann. Ret | Max DD | Trades | DSR p | MC+ % | Bootstrap |")
         w(f"|------|--------|----------|--------|-----------|----------|--------|--------|-------|-------|-----------|")
         for i, s in enumerate(selected[:40]):
             p_str = str(s.params) if s.params else "-"
@@ -864,15 +995,39 @@ def phase6_report(
           f"Consider relaxing criteria or reviewing cost assumptions.")
         w(f"")
 
-    # --- Phase 3: Out-of-Sample Analysis ---
-    w(f"## Phase 3: Out-of-Sample Equity (stitched walk-forward test windows, vs Buy-and-Hold)")
+    # --- Selection-span PBO ---
+    w(f"## Selection-Span PBO (CSCV)")
+    w(f"")
+    if selection_pbo:
+        w(f"Probability of Backtest Overfitting on the selection span only "
+          f"(evaluation holdout excluded).  Strategy-level stitched selection "
+          f"equity; understates the full grid search.")
+        w(f"")
+        w(f"| Symbol | PBO | P(OOS loss) | Trials | Partitions | Combinations |")
+        w(f"|--------|-----|-------------|--------|------------|--------------|")
+        for sym in sorted(selection_pbo):
+            info = selection_pbo[sym]
+            if "error" in info:
+                w(f"| {sym} | — | — | {info.get('n_trials', 0)} | — | error: {info['error']} |")
+            else:
+                w(f"| {sym} | {info['pbo']:.3f} | {info['prob_oos_loss']:.3f} | "
+                  f"{info['n_trials']} | {info['n_partitions']} | {info['n_combinations']} |")
+        w(f"")
+    else:
+        w(f"PBO not computed for this run.")
+        w(f"")
+
+    # --- Phase 3: Final-eval Analysis ---
+    w(f"## Phase 3: Final-Eval Equity (untouched evaluation windows, vs Buy-and-Hold)")
     w(f"")
     if detailed:
-        w(f"Parameters re-fitted on each training window; only the following test window is scored. "
-          f"Buy-and-hold covers the same OOS span.")
+        w(f"Parameters re-fitted on each evaluation training window "
+          f"(tr ≥ {window_split.eval_start_frac:.0%}); only evaluation test "
+          f"windows (from {window_split.evaluation_test_start_frac:.0%}) are scored. "
+          f"Buy-and-hold covers the same evaluation span.  Selection never saw these bars.")
         w(f"")
-        w(f"| Symbol | Strategy | OOS Span | Total Ret | Ann. Ret | Sharpe | Sortino | Max DD | Calmar | Trades | B&H Ret | B&H Sharpe |")
-        w(f"|--------|----------|----------|----------|----------|--------|---------|--------|--------|--------|---------|------------|")
+        w(f"| Symbol | Strategy | Eval Span | Total Ret | Ann. Ret | Sharpe | Sortino | Max DD | Calmar | Trades | B&H Ret | B&H Sharpe |")
+        w(f"|--------|----------|-----------|----------|----------|--------|---------|--------|--------|--------|---------|------------|")
         for d in detailed[:30]:
             m = d.metrics
             w(f"| {d.symbol} | {d.strategy} | {d.equity.index[0]:%Y-%m-%d}→{d.equity.index[-1]:%Y-%m-%d} | "
@@ -885,15 +1040,16 @@ def phase6_report(
         w(f"")
 
     # --- Phase 4: Portfolio ---
-    w(f"## Phase 4: Walk-Forward Multi-Asset Portfolio")
+    w(f"## Phase 4: Walk-Forward Multi-Asset Portfolio (evaluation sleeves)")
     w(f"")
     if portfolios:
         p0 = portfolios[0]
-        w(f"Sleeves aligned on shared timestamps. At each rebalance the strategy per asset "
-          f"(best trailing OOS Sharpe) and the weights use earlier OOS data only; "
+        w(f"Sleeves aligned on shared timestamps from the evaluation holdout only. "
+          f"At each rebalance the strategy per asset (best trailing eval Sharpe) and "
+          f"the weights use earlier evaluation blocks only; "
           f"evaluation {p0.equity.index[0]:%Y-%m-%d}→{p0.equity.index[-1]:%Y-%m-%d}. "
-          f"Candidates were gated in Phase 2 on statistics spanning the whole OOS period, "
-          f"so some selection bias remains.")
+          f"Phase 2 gated candidates on the earlier selection span, so these scores "
+          f"do not reuse the selection OOS.")
         w(f"")
         w(f"| Portfolio | Ann. Return | Sharpe | Sortino | Max DD | Vol | Calmar |")
         w(f"|-----------|------------|--------|---------|--------|-----|--------|")
@@ -914,11 +1070,11 @@ def phase6_report(
                     f"{rb['weights'][s]:.1%} {rb['strategies'][s]}" for s in syms) + " |")
             w(f"")
     else:
-        w(f"Portfolio construction skipped (fewer than two assets with OOS sleeves).")
+        w(f"Portfolio construction skipped (fewer than two assets with evaluation sleeves).")
         w(f"")
 
     # --- Phase 5: Cost Sensitivity ---
-    w(f"## Phase 5: Cost Sensitivity & Regime Stability (out-of-sample)")
+    w(f"## Phase 5: Cost Sensitivity & Regime Stability (evaluation span)")
     w(f"")
     if cost_sensitivity.get("strategies"):
         w(f"| Scenario | Cost scale | Kernel commission/side | Slippage (buy/sell) | Funding/bar | Stop slippage |")
@@ -979,18 +1135,26 @@ def phase6_report(
     w(f"## Methodology")
     w(f"")
     w(f"### Anti-Overfitting Framework")
-    w(f"1. **Walk-Forward Validation**: {len(DEFAULT_WF_WINDOWS)} expanding windows "
-      f"(train to 30/40/50% → 80/90/100%)")
-    w(f"   - Parameter optimization ONLY in training window")
+    w(f"1. **Selection / Evaluation Split**: hard cut at "
+      f"{window_split.eval_start_frac:.0%} of the bar index "
+      f"(selection te≤cut; evaluation tr≥cut; test intervals do not overlap)")
+    w(f"2. **Walk-Forward Validation**: {len(DEFAULT_WF_WINDOWS)} expanding windows; "
+      f"{len(window_split.selection_windows)} used for selection, "
+      f"{len(window_split.evaluation_windows)} held out for final scores")
+    w(f"   - Parameter optimization ONLY in each window's training slice")
     w(f"   - Validation gate rejects train/OOS divergence")
-    w(f"   - {DEFAULT_EMBARGO}-bar embargo between train and validation")
-    w(f"2. **Monte Carlo Perturbation**: Add Gaussian noise (σ=0.2%) to OHLC, test stability")
-    w(f"3. **OHLC Shuffle**: Randomize O/H/L/C roles within each bar")
-    w(f"4. **Block Bootstrap**: Resample contiguous 20-bar blocks with replacement")
-    w(f"5. **Deflated Sharpe Ratio**: Bailey & Lopez de Prado (2014) correction for multiple testing")
-    w(f"6. **Out-of-Sample Reporting**: Phases 3-5 use only stitched walk-forward test windows")
-    w(f"7. **Cost Sensitivity**: Every cost component at 0.5x / 1x / 2x of base")
-    w(f"8. **Regime Stability**: Compare first-half vs second-half of the OOS period")
+    w(f"   - {window_split.embargo}-bar embargo between train and validation; "
+      f"CPCV callers should pass ``end_frac={window_split.eval_start_frac}`` so folds "
+      f"never observe the evaluation holdout")
+    w(f"3. **Monte Carlo Perturbation**: Add Gaussian noise (σ=0.2%) to OHLC on the "
+      f"*last selection* test window only")
+    w(f"4. **OHLC Shuffle**: Randomize O/H/L/C roles within each bar")
+    w(f"5. **Block Bootstrap**: Resample contiguous 20-bar blocks with replacement")
+    w(f"6. **Deflated Sharpe Ratio**: Bailey & Lopez de Prado (2014) correction for multiple testing")
+    w(f"7. **Selection-Span PBO**: CSCV PBO reported per symbol on selection equity only")
+    w(f"8. **Final-Eval Reporting**: Phases 3-5 score only the untouched evaluation windows")
+    w(f"9. **Cost Sensitivity**: Every cost component at 0.5x / 1x / 2x of base")
+    w(f"10. **Regime Stability**: Compare first-half vs second-half of the evaluation span")
     w(f"")
     w(f"### Execution Model")
     w(f"- **Fill Mode**: next_open (signal at bar t, fill at bar t+1 open)")
@@ -1004,7 +1168,7 @@ def phase6_report(
     w(f"")
     w(f"### Disclaimers")
     w(f"- Past performance does not guarantee future results")
-    w(f"- OOS results may still overstate live performance due to execution slippage variance")
+    w(f"- Evaluation-span results may still overstate live performance due to execution slippage variance")
     w(f"- Funding rates are assumed constant; real rates fluctuate with market sentiment")
     w(f"- Data covers {list(audit.values())[0]['date_range'] if audit else 'N/A'}")
     w(f"")
@@ -1050,6 +1214,15 @@ def phase6_report(
         "timestamp": ts,
         "selection_mode": selection.mode,
         "selection_filters": selection.filters,
+        "window_split": {
+            "eval_start_frac": window_split.eval_start_frac,
+            "embargo": window_split.embargo,
+            "selection_windows": [list(x) for x in window_split.selection_windows],
+            "evaluation_windows": [list(x) for x in window_split.evaluation_windows],
+            "selection_end_frac": window_split.selection_end_frac,
+            "evaluation_test_start_frac": window_split.evaluation_test_start_frac,
+        },
+        "selection_pbo": selection_pbo,
         "config": {
             "leverage": config.leverage,
             "interval": config.interval,
@@ -1064,6 +1237,9 @@ def phase6_report(
         "scan_stats": {
             "total_combos": scan_result.total_combos,
             "elapsed_seconds": scan_result.elapsed_seconds,
+            "role": scan_result.role,
+            "wf_windows": [list(x) for x in scan_result.wf_windows],
+            "eval_start_frac": scan_result.eval_start_frac,
         },
         "selected_strategies": [
             {
@@ -1072,15 +1248,17 @@ def phase6_report(
                 "sharpe": s.sharpe, "ann_ret": s.ann_ret,
                 "oos_dd": s.oos_dd, "dsr_p": s.dsr_p,
                 "wf_score": s.wf_score,
+                "span": "selection",
             }
             for s in selected[:40]
         ],
-        "oos_detailed": [
+        "eval_detailed": [
             {"symbol": d.symbol, "strategy": d.strategy,
-             "oos_start": d.equity.index[0], "oos_end": d.equity.index[-1],
+             "eval_start": d.equity.index[0], "eval_end": d.equity.index[-1],
              "metrics": d.metrics,
              "window_params": [list(f.params) if f.params else None for f in d.windows],
-             "window_gated": [f.gated for f in d.windows]}
+             "window_gated": [f.gated for f in d.windows],
+             "span": "evaluation"}
             for d in detailed
         ],
         "portfolios": [
@@ -1094,7 +1272,7 @@ def phase6_report(
         "buy_and_hold": bh_benchmarks,
         "best_per_symbol": {
             sym: {"strategy": s.strategy, "sharpe": s.sharpe, "ann_ret": s.ann_ret,
-                  "params": list(s.params) if s.params else None}
+                  "params": list(s.params) if s.params else None, "span": "selection"}
             for sym, s in best_per_sym.items()
         },
     }
@@ -1118,7 +1296,27 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument("--allow-relaxed", action="store_true",
                         help=f"If nothing passes the Phase 2 filters, continue with {RELAXED_FILTERS} "
                              f"candidates instead of stopping; all outputs are labelled RELAXED")
+    parser.add_argument(
+        "--eval-start-frac", type=float, default=DEFAULT_EVAL_START_FRAC,
+        help=(f"Fraction of the bar index where selection ends and the untouched "
+              f"evaluation holdout begins (default: {DEFAULT_EVAL_START_FRAC}). "
+              f"Fail-closed if either side has no walk-forward windows."),
+    )
+    parser.add_argument(
+        "--skip-pbo", action="store_true",
+        help="Skip selection-span CSCV PBO (faster; still separates windows)",
+    )
     args = parser.parse_args(argv)
+
+    try:
+        window_split = split_selection_eval_windows(
+            DEFAULT_WF_WINDOWS,
+            eval_start_frac=args.eval_start_frac,
+            embargo=DEFAULT_EMBARGO,
+            fail_closed=True,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"Invalid selection/evaluation window split: {exc}") from exc
 
     t_start = time.time()
     logger.info("=" * 60)
@@ -1126,6 +1324,9 @@ def main(argv: Optional[List[str]] = None):
     logger.info(f"  Mode: {'FAST' if args.fast else 'FULL'}"
                 f"{' | relaxed selection allowed' if args.allow_relaxed else ''}")
     logger.info(f"  Leverage: {args.leverage}x | Interval: {args.interval}")
+    logger.info(f"  Window split: eval_start_frac={window_split.eval_start_frac:.2f} | "
+                f"selection={list(window_split.selection_windows)} | "
+                f"evaluation={list(window_split.evaluation_windows)}")
     logger.info("=" * 60)
 
     # --- Load data ---
@@ -1173,20 +1374,38 @@ def main(argv: Optional[List[str]] = None):
     audit = phase0_data_audit(dfs)
     gc.collect()
 
-    scan_result = phase1_robust_scan(data_arrays, config, fast=args.fast)
+    scan_result = phase1_robust_scan(
+        data_arrays, config, window_split=window_split, fast=args.fast,
+    )
     gc.collect()
 
     selection = phase2_select(scan_result, allow_relaxed=args.allow_relaxed)
     require_selection(selection)
     gc.collect()
 
-    detailed = phase3_detailed(selection.strategies, data_arrays, dates, config)
+    if args.skip_pbo:
+        selection_pbo: Dict[str, Any] = {}
+    else:
+        selection_pbo = selection_span_pbo(
+            data_arrays, config, window_split,
+            n_partitions=4 if args.fast else 8,
+        )
+        gc.collect()
+
+    detailed = phase3_detailed(
+        selection.strategies, data_arrays, dates, config, window_split=window_split,
+    )
     gc.collect()
 
-    portfolios = phase4_portfolio(detailed, bpy)
+    # Portfolio blocks track evaluation windows (not the full historical WF count).
+    portfolios = phase4_portfolio(
+        detailed, bpy, n_blocks=max(2, len(window_split.evaluation_windows)),
+    )
     gc.collect()
 
-    cost_sensitivity = phase5_cost_sensitivity(detailed, data_arrays, dates, config)
+    cost_sensitivity = phase5_cost_sensitivity(
+        detailed, data_arrays, dates, config, window_split=window_split,
+    )
     gc.collect()
 
     elapsed = time.time() - t_start
@@ -1201,6 +1420,8 @@ def main(argv: Optional[List[str]] = None):
         bh_benchmarks=bh_benchmarks,
         config=config,
         elapsed=elapsed,
+        window_split=window_split,
+        selection_pbo=selection_pbo,
     )
 
     logger.info("=" * 60)

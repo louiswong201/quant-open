@@ -40,7 +40,16 @@ from .kernels import (
 )
 
 # ── Robust scan / CPCV ───────────────────────────────────────────────
-from .robust_scan import CPCVResult, RobustScanResult, run_cpcv_scan, run_robust_scan
+from .robust_scan import (
+    CPCVResult,
+    DEFAULT_EVAL_START_FRAC,
+    RobustScanResult,
+    SelectionEvalSplit,
+    run_cpcv_scan,
+    run_robust_scan,
+    split_selection_eval_windows,
+    truncate_data_to_frac,
+)
 
 # ── Internal modules (importable, not in __all__) ─────────────────────
 from .backtest_engine import BacktestEngine
@@ -86,9 +95,15 @@ __all__ = [
     "PortfolioResult",
     "MultiTFBacktestResult",
     "FUSION_MODES",
-    # CPCV
+    # CPCV / selection-eval windows
     "run_cpcv_scan",
+    "run_robust_scan",
     "CPCVResult",
+    "RobustScanResult",
+    "SelectionEvalSplit",
+    "DEFAULT_EVAL_START_FRAC",
+    "split_selection_eval_windows",
+    "truncate_data_to_frac",
     # Detailed kernel API
     "DetailedKernelResult",
     "run_kernel_detailed",
