@@ -35,6 +35,63 @@ def _closed_klines(data: Any, now_ms: Optional[float] = None) -> List[Any]:
         now_ms = time.time() * 1000.0 if now_ms is None else now_ms
         return [k for k in rows if float(k[6]) < now_ms]
     return rows[:-1]
+
+
+def _ts_key(ts: Any) -> float:
+    """UTC seconds for ordering / gap checks. Naive datetimes are treated as UTC."""
+    if ts is None:
+        return 0.0
+    if hasattr(ts, "to_pydatetime"):
+        ts = ts.to_pydatetime()
+    if isinstance(ts, datetime):
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return float(ts.timestamp())
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ts_close(a: Any, b: Any, tol: float = 1.0) -> bool:
+    return abs(_ts_key(a) - _ts_key(b)) <= tol
+
+
+def _merge_window_with_klines(
+    window: "_RollingWindow",
+    symbol: str,
+    interval: str,
+    klines: List[Any],
+) -> List[BarEvent]:
+    """Insert closed klines missing from ``window`` (including holes).
+
+    Returns newly added bars in timestamp order. Existing bars keep their
+    original OHLCV; the window is rebuilt so timestamps stay sorted.
+    """
+    existing = window.to_bar_events(symbol, interval)
+    known = {_ts_key(b.timestamp) for b in existing}
+    added: List[BarEvent] = []
+    for k in klines:
+        ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc)
+        key = _ts_key(ts)
+        if any(abs(key - prev) <= 1.0 for prev in known):
+            continue
+        bar = BarEvent(
+            symbol=symbol,
+            timestamp=ts,
+            open=float(k[1]), high=float(k[2]),
+            low=float(k[3]), close=float(k[4]),
+            volume=float(k[5]),
+            interval=interval,
+        )
+        added.append(bar)
+        known.add(key)
+    if added:
+        window.replace_bars(existing + added)
+        added.sort(key=lambda b: _ts_key(b.timestamp))
+    return added
+
+
 import pandas as pd
 
 try:
@@ -155,6 +212,59 @@ class _RollingWindow:
             return None
         idx = (self._date_write - 1) % self._maxlen
         return self._dates[idx]
+
+    def timestamps(self) -> List[Any]:
+        """Bar timestamps in chronological append order."""
+        n = self._count
+        if n == 0:
+            return []
+        if n < self._maxlen:
+            return list(self._dates[:n])
+        s = self._date_write
+        return list(self._dates[s:] + self._dates[:s])
+
+    def to_bar_events(self, symbol: str, interval: str = "") -> List[BarEvent]:
+        """Rebuild BarEvent list from the window (chronological)."""
+        df = self.to_dataframe()
+        if df.empty:
+            return []
+        bars: List[BarEvent] = []
+        for _, row in df.iterrows():
+            ts = row["date"]
+            if hasattr(ts, "to_pydatetime"):
+                ts = ts.to_pydatetime()
+            bars.append(
+                BarEvent(
+                    symbol=symbol,
+                    timestamp=ts,
+                    open=float(row["open"]),
+                    high=float(row["high"]),
+                    low=float(row["low"]),
+                    close=float(row["close"]),
+                    volume=float(row["volume"]),
+                    interval=interval,
+                )
+            )
+        return bars
+
+    def replace_bars(self, bars: List[BarEvent]) -> None:
+        """Replace window contents with ``bars`` sorted by timestamp."""
+        ordered = sorted(bars, key=lambda b: _ts_key(b.timestamp))
+        fresh = _RollingWindow(maxlen=self._maxlen)
+        for bar in ordered[-self._maxlen :]:
+            fresh.append(bar)
+        self._use_rust = fresh._use_rust
+        if self._use_rust:
+            self._rust_buf = fresh._rust_buf
+        else:
+            self._buf = fresh._buf
+            self._write = fresh._write
+        self._dates = fresh._dates
+        self._date_write = fresh._date_write
+        self._count = fresh._count
+        self._dirty = True
+        self._df_cache = None
+        self._arr_cache = None
 
     def _rebuild_arrays(self) -> None:
         """Rebuild the ordered array cache (single copy per column)."""
@@ -482,10 +592,36 @@ class BinanceFeed:
                         self._symbol, attempts, 20, wait, e,
                     )
                     await asyncio.sleep(wait)
+                    async for filled in self._backfill_after_reconnect():
+                        yield filled
                 else:
                     break
             else:
                 self._reconnect_attempts = 0
+
+    async def _backfill_after_reconnect(self) -> AsyncIterator[BarEvent]:
+        """REST-fill holes after a WS drop and yield the recovered bars."""
+        import aiohttp
+        url = (
+            f"https://api.binance.com/api/v3/klines"
+            f"?symbol={self._symbol}&interval={self._interval}&limit=50"
+        )
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess:
+                async with sess.get(url) as resp:
+                    data = await resp.json()
+            added = _merge_window_with_klines(
+                self._window, self._symbol, self._interval, _closed_klines(data),
+            )
+            if added:
+                logger.info(
+                    "Backfilled %d bars for %s after WS reconnect",
+                    len(added), self._symbol,
+                )
+            for bar in added:
+                yield bar
+        except Exception as e:
+            logger.warning("Backfill %s failed: %s", self._symbol, e)
 
     def get_window(self) -> pd.DataFrame:
         return self._window.to_dataframe()
@@ -765,35 +901,32 @@ class BinanceCombinedFeed:
                     window = self._windows.get(iv)
                     if window is None:
                         continue
-                    # Fetch last 10 bars to cover any gap
+                    # Fetch recent closed bars so holes behind a later WS bar can fill.
                     url = (
                         f"https://api.binance.com/api/v3/klines"
-                        f"?symbol={self._symbol}&interval={iv}&limit=10"
+                        f"?symbol={self._symbol}&interval={iv}&limit=50"
                     )
                     try:
                         async with sess.get(url) as resp:
                             data = await resp.json()
-                        filled = 0
-                        for k in _closed_klines(data):
-                            bar_ts = datetime.fromtimestamp(k[0] / 1000, tz=timezone.utc)
-                            # Only add bars that are newer than the last bar in window
-                            last_bar_ts = window.last_timestamp() if hasattr(window, 'last_timestamp') else None
-                            if last_bar_ts is not None and bar_ts <= last_bar_ts:
-                                continue
-                            bar = BarEvent(
-                                symbol=self._symbol,
-                                timestamp=bar_ts,
-                                open=float(k[1]), high=float(k[2]),
-                                low=float(k[3]), close=float(k[4]),
-                                volume=float(k[5]),
-                                interval=iv,
-                            )
-                            window.append(bar)
-                            filled += 1
-                        if filled > 0:
+                        added = _merge_window_with_klines(
+                            window, self._symbol, iv, _closed_klines(data),
+                        )
+                        for bar in added:
+                            for cb in self._bar_callbacks:
+                                try:
+                                    result = cb(bar)
+                                    if asyncio.iscoroutine(result):
+                                        await result
+                                except Exception as e:
+                                    logger.error(
+                                        "Bar callback error %s@%s: %s",
+                                        self._symbol, iv, e,
+                                    )
+                        if added:
                             logger.info(
                                 "Backfilled %d bars for %s@%s after WS reconnect",
-                                filled, self._symbol, iv,
+                                len(added), self._symbol, iv,
                             )
                     except Exception as e:
                         logger.warning("Backfill %s@%s failed: %s", self._symbol, iv, e)
@@ -832,6 +965,11 @@ class PriceFeedManager:
         self._on_tick_callbacks: List[Callable[[TickEvent], Any]] = []
         self._latest_prices: Dict[str, float] = {}
         self._feed_state: Dict[str, Dict[str, Any]] = {}
+        self._on_halt_callbacks: List[Callable[..., Any]] = []
+
+    def on_halt(self, callback: Callable[..., Any]) -> None:
+        """Register a callback invoked when a feed latches a data-gap halt."""
+        self._on_halt_callbacks.append(callback)
 
     def add_symbol(self, symbol: str) -> None:
         if symbol in self._feeds or symbol in self._multi_tf_feeds:
@@ -875,16 +1013,7 @@ class PriceFeedManager:
         self._latest_prices[tick.symbol] = tick.price
         state = self._feed_state.setdefault(
             tick.symbol,
-            {
-                "last_tick_ts": None,
-                "last_bar_ts": None,
-                "tick_count": 0,
-                "bar_count": 0,
-                "out_of_order": 0,
-                "gap_count": 0,
-                "lag_ms": 0.0,
-                "interval": self._interval,
-            },
+            self._blank_state(interval=self._interval, symbol=tick.symbol),
         )
         state["tick_count"] += 1
         state["lag_ms"] = max(0.0, (time.time() - tick.timestamp.timestamp()) * 1000.0)
@@ -892,6 +1021,222 @@ class PriceFeedManager:
         if last_tick is not None and tick.timestamp <= last_tick:
             state["out_of_order"] += 1
         state["last_tick_ts"] = tick.timestamp
+
+    def _blank_state(self, *, interval: str, symbol: Optional[str] = None) -> Dict[str, Any]:
+        state: Dict[str, Any] = {
+            "last_tick_ts": None,
+            "last_bar_ts": None,
+            "tick_count": 0,
+            "bar_count": 0,
+            "out_of_order": 0,
+            "gap_count": 0,
+            "lag_ms": 0.0,
+            "interval": interval,
+            "halted": False,
+            "halt_reason": "",
+            "gap_from_ts": None,
+            "pending_bars": [],
+        }
+        if symbol is not None:
+            state["symbol"] = symbol
+        return state
+
+    def _state_symbol(self, key: str, state: Dict[str, Any]) -> str:
+        if state.get("symbol"):
+            return str(state["symbol"])
+        return key.split(":", 1)[0]
+
+    def is_halted(self, symbol: Optional[str] = None) -> bool:
+        for key, state in self._feed_state.items():
+            if not state.get("halted"):
+                continue
+            if symbol is None:
+                return True
+            if key == symbol or key.startswith(f"{symbol}:") or state.get("symbol") == symbol:
+                return True
+        return False
+
+    def _matching_halt_keys(self, symbol: Optional[str], interval: Optional[str]) -> List[str]:
+        keys: List[str] = []
+        for key, state in self._feed_state.items():
+            if not state.get("halted"):
+                continue
+            key_symbol = self._state_symbol(key, state)
+            key_interval = state.get("interval")
+            if symbol is not None and key_symbol != symbol and key != symbol:
+                continue
+            if interval is not None and key_interval != interval and key != f"{symbol}:{interval}":
+                continue
+            keys.append(key)
+        return keys
+
+    def _known_timestamps(self, key: str, state: Dict[str, Any]) -> List[float]:
+        stamps: List[float] = []
+        symbol = self._state_symbol(key, state)
+        interval = state.get("interval")
+        try:
+            window = self.get_window(symbol, interval if ":" in key else None)
+        except Exception:
+            window = None
+        if window is not None and not window.empty and "date" in window.columns:
+            stamps.extend(_ts_key(ts) for ts in window["date"].tolist())
+        for bar in state.get("pending_bars") or []:
+            stamps.append(_ts_key(bar.timestamp))
+        last_bar = state.get("last_bar_ts")
+        if last_bar is not None:
+            stamps.append(_ts_key(last_bar))
+        gap_from = state.get("gap_from_ts")
+        if gap_from is not None:
+            stamps.append(_ts_key(gap_from))
+        return stamps
+
+    def _gap_is_filled(self, key: str, state: Dict[str, Any]) -> bool:
+        gap_from = state.get("gap_from_ts")
+        if gap_from is None:
+            return False
+        interval = state.get("interval") or self._interval
+        expected = float(_INTERVAL_SECONDS.get(interval, 0) or 0)
+        if expected <= 0:
+            return False
+        stamps = self._known_timestamps(key, state)
+        if not stamps:
+            return False
+        latest = max(stamps)
+        cursor = _ts_key(gap_from) + expected
+        # Contiguous bars from the last good timestamp through the latest seen bar.
+        while cursor <= latest + 1.0:
+            if not any(abs(cursor - s) <= 1.0 for s in stamps):
+                return False
+            cursor += expected
+        return latest + 1.0 >= _ts_key(gap_from) + expected
+
+    def _buffer_pending(self, state: Dict[str, Any], bar: BarEvent) -> None:
+        pending: List[BarEvent] = list(state.get("pending_bars") or [])
+        if not any(_ts_close(bar.timestamp, existing.timestamp) for existing in pending):
+            pending.append(bar)
+            pending.sort(key=lambda b: _ts_key(b.timestamp))
+        state["pending_bars"] = pending
+
+    async def _dispatch_bar(self, bar: BarEvent) -> None:
+        for cb in self._on_bar_callbacks:
+            try:
+                result = cb(bar)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception as e:
+                logger.error("Bar callback error for %s: %s", bar.symbol, e)
+
+    async def _notify_halt(self, key: str, state: Dict[str, Any]) -> None:
+        reason = str(state.get("halt_reason") or "data gap")
+        for cb in self._on_halt_callbacks:
+            try:
+                result = cb(key, reason)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception as e:
+                logger.error("Halt callback error for %s: %s", key, e)
+
+    async def _enter_halt(
+        self,
+        key: str,
+        state: Dict[str, Any],
+        bar: BarEvent,
+        last_bar: Any,
+        expected_sec: float,
+        gap_sec: float,
+    ) -> None:
+        missing = gap_sec / expected_sec if expected_sec else 0.0
+        label = f"{bar.symbol}@{bar.interval}" if bar.interval else bar.symbol
+        reason = f"DATA GAP: {label} missing {missing:.0f} bars"
+        logger.critical("%s — halting feed", reason)
+        state["halted"] = True
+        state["halt_reason"] = reason
+        state["gap_from_ts"] = last_bar
+        state["gap_count"] = int(state.get("gap_count", 0))  # already incremented by caller if needed
+        self._buffer_pending(state, bar)
+        await self._notify_halt(key, state)
+
+    async def _resume_halt(self, key: str, state: Dict[str, Any], *, reason: str) -> None:
+        pending = sorted(state.get("pending_bars") or [], key=lambda b: _ts_key(b.timestamp))
+        logger.warning("Feed halt cleared for %s (%s); replaying %d buffered bar(s)", key, reason, len(pending))
+        state["halted"] = False
+        state["halt_reason"] = ""
+        state["gap_from_ts"] = None
+        state["pending_bars"] = []
+        for bar in pending:
+            state["last_bar_ts"] = bar.timestamp
+            await self._dispatch_bar(bar)
+
+    async def clear_halt(
+        self,
+        symbol: Optional[str] = None,
+        interval: Optional[str] = None,
+    ) -> int:
+        """Operator confirmation: resume halted feed(s) even if the gap remains."""
+        cleared = 0
+        for key in self._matching_halt_keys(symbol, interval):
+            await self._resume_halt(key, self._feed_state[key], reason="operator_confirmed")
+            cleared += 1
+        return cleared
+
+    async def recover_if_gap_filled(
+        self,
+        symbol: Optional[str] = None,
+        interval: Optional[str] = None,
+    ) -> int:
+        """Resume only feeds whose missing bars are now present."""
+        recovered = 0
+        for key in list(self._matching_halt_keys(symbol, interval)):
+            state = self._feed_state[key]
+            if self._gap_is_filled(key, state):
+                await self._resume_halt(key, state, reason="gap_filled")
+                recovered += 1
+        return recovered
+
+    async def _ingest_bar(self, key: str, state: Dict[str, Any], bar: BarEvent) -> None:
+        self._latest_prices[bar.symbol] = bar.close
+        state["bar_count"] += 1
+        state["lag_ms"] = max(0.0, (time.time() - bar.timestamp.timestamp()) * 1000.0)
+        interval = bar.interval or state.get("interval") or self._interval
+        state["interval"] = interval
+        if "symbol" not in state:
+            state["symbol"] = bar.symbol
+
+        if state.get("halted"):
+            gap_from = state.get("gap_from_ts")
+            if gap_from is not None and _ts_key(bar.timestamp) <= _ts_key(gap_from) + 1.0:
+                logger.warning("Stale bar ignored while halted for %s", key)
+                return
+            # Missing bars may arrive after the jump; keep them for gap-fill recovery.
+            self._buffer_pending(state, bar)
+            last_bar = state.get("last_bar_ts")
+            if last_bar is None or _ts_key(bar.timestamp) >= _ts_key(last_bar):
+                state["last_bar_ts"] = bar.timestamp
+            if self._gap_is_filled(key, state):
+                await self._resume_halt(key, state, reason="gap_filled")
+            else:
+                logger.warning("Feed halted for %s — skipping bar dispatch", key)
+            return
+
+        last_bar = state.get("last_bar_ts")
+        if last_bar is not None:
+            if _ts_key(bar.timestamp) <= _ts_key(last_bar):
+                state["out_of_order"] += 1
+                logger.warning("Out-of-order bar ignored for %s", key)
+                return
+            expected_sec = float(_INTERVAL_SECONDS.get(interval, 0) or 0)
+            if expected_sec > 0:
+                gap_sec = _ts_key(bar.timestamp) - _ts_key(last_bar)
+                if gap_sec > expected_sec * 1.5:
+                    state["gap_count"] += 1
+                if gap_sec > expected_sec * 2.5:
+                    state["last_bar_ts"] = bar.timestamp
+                    await self._enter_halt(key, state, bar, last_bar, expected_sec, gap_sec)
+                    if self._gap_is_filled(key, state):
+                        await self._resume_halt(key, state, reason="gap_filled")
+                    return
+        state["last_bar_ts"] = bar.timestamp
+        await self._dispatch_bar(bar)
 
     async def run(self) -> None:
         all_tick_cbs = [self._handle_tick] + list(self._on_tick_callbacks)
@@ -902,49 +1247,11 @@ class PriceFeedManager:
 
         async def _run_feed(feed: Any) -> None:
             async for bar in feed.bars():
-                self._latest_prices[bar.symbol] = bar.close
                 state = self._feed_state.setdefault(
                     bar.symbol,
-                    {
-                        "last_tick_ts": None,
-                        "last_bar_ts": None,
-                        "tick_count": 0,
-                        "bar_count": 0,
-                        "out_of_order": 0,
-                        "gap_count": 0,
-                        "lag_ms": 0.0,
-                        "interval": getattr(feed, "_interval", self._interval),
-                    },
+                    self._blank_state(interval=getattr(feed, "_interval", self._interval), symbol=bar.symbol),
                 )
-                state["bar_count"] += 1
-                state["lag_ms"] = max(0.0, (time.time() - bar.timestamp.timestamp()) * 1000.0)
-                last_bar = state.get("last_bar_ts")
-                if last_bar is not None:
-                    if bar.timestamp <= last_bar:
-                        state["out_of_order"] += 1
-                        logger.warning("Out-of-order bar ignored for %s", bar.symbol)
-                        continue
-                    expected_sec = _INTERVAL_SECONDS.get(bar.interval or state.get("interval") or self._interval, 0)
-                    if expected_sec > 0:
-                        gap_sec = (bar.timestamp - last_bar).total_seconds()
-                        if gap_sec > expected_sec * 1.5:
-                            state["gap_count"] += 1
-                        if gap_sec > expected_sec * 2.5:
-                            logger.critical("DATA GAP: %s missing %.0f bars — halting feed", bar.symbol, gap_sec / expected_sec)
-                            state["halted"] = True
-                state["last_bar_ts"] = bar.timestamp
-                state["interval"] = bar.interval or state.get("interval") or self._interval
-                # Skip bar dispatch if feed is halted due to data gap
-                if state.get("halted"):
-                    logger.warning("Feed halted for %s — skipping bar dispatch", bar.symbol)
-                    continue
-                for cb in self._on_bar_callbacks:
-                    try:
-                        result = cb(bar)
-                        if asyncio.iscoroutine(result):
-                            await result
-                    except Exception as e:
-                        logger.error("Bar callback error for %s: %s", bar.symbol, e)
+                await self._ingest_bar(bar.symbol, state, bar)
 
         tasks = [asyncio.create_task(_run_feed(f)) for f in self._feeds.values()]
 
@@ -955,54 +1262,14 @@ class PriceFeedManager:
 
         # -- multi-interval feeds --
         async def _dispatch_multi_bar(bar: BarEvent) -> None:
-            self._latest_prices[bar.symbol] = bar.close
             # Multi-TF: use per-symbol-per-interval state key so 4h gaps
             # are tracked independently of 1h gaps (was using per-symbol only)
             state_key = f"{bar.symbol}:{bar.interval}" if bar.interval else bar.symbol
             state = self._feed_state.setdefault(
                 state_key,
-                {
-                    "last_tick_ts": None,
-                    "last_bar_ts": None,
-                    "tick_count": 0,
-                    "bar_count": 0,
-                    "out_of_order": 0,
-                    "gap_count": 0,
-                    "lag_ms": 0.0,
-                    "interval": bar.interval,
-                    "symbol": bar.symbol,
-                },
+                self._blank_state(interval=bar.interval or self._interval, symbol=bar.symbol),
             )
-            state["bar_count"] += 1
-            state["lag_ms"] = max(0.0, (time.time() - bar.timestamp.timestamp()) * 1000.0)
-            last_bar = state.get("last_bar_ts")
-            if last_bar is not None:
-                if bar.timestamp <= last_bar:
-                    state["out_of_order"] += 1
-                    logger.warning("Out-of-order multi-TF bar ignored for %s@%s", bar.symbol, bar.interval)
-                    return
-                expected_sec = _INTERVAL_SECONDS.get(bar.interval or state.get("interval"), 0)
-                if expected_sec > 0:
-                    gap_sec = (bar.timestamp - last_bar).total_seconds()
-                    if gap_sec > expected_sec * 1.5:
-                        state["gap_count"] += 1
-                    if gap_sec > expected_sec * 2.5:
-                        logger.critical("DATA GAP: %s@%s missing %.0f bars — halting feed", bar.symbol, bar.interval, gap_sec / expected_sec)
-                        state["halted"] = True
-            state["last_bar_ts"] = bar.timestamp
-            state["interval"] = bar.interval
-            # Skip bar dispatch if feed is halted due to data gap
-            if state.get("halted"):
-                logger.warning("Feed halted for %s@%s — skipping bar dispatch", bar.symbol, bar.interval)
-                return
-            for cb in self._on_bar_callbacks:
-                try:
-                    result = cb(bar)
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception as e:
-                    logger.error("Bar callback error for %s@%s: %s",
-                                 bar.symbol, bar.interval, e)
+            await self._ingest_bar(state_key, state, bar)
 
         for mfeed in self._multi_tf_feeds.values():
             mfeed._tick_callbacks = all_tick_cbs
@@ -1019,9 +1286,11 @@ class PriceFeedManager:
     def get_window(self, symbol: str, interval: Optional[str] = None) -> pd.DataFrame:
         mfeed = self._multi_tf_feeds.get(symbol)
         if mfeed is not None:
-            return mfeed.get_window(interval)
+            getter = getattr(mfeed, "get_window", None)
+            return getter(interval) if callable(getter) else pd.DataFrame()
         feed = self._feeds.get(symbol)
-        return feed.get_window() if feed else pd.DataFrame()
+        getter = getattr(feed, "get_window", None) if feed is not None else None
+        return getter() if callable(getter) else pd.DataFrame()
 
     def get_arrays(self, symbol: str, interval: Optional[str] = None) -> Dict[str, np.ndarray]:
         mfeed = self._multi_tf_feeds.get(symbol)
@@ -1048,16 +1317,20 @@ class PriceFeedManager:
         now = time.time()
         feeds: Dict[str, Any] = {}
         feed_healthy = True
+        any_halted = False
         for sym, state in self._feed_state.items():
             last_bar = state.get("last_bar_ts")
             age_ms = None
             if last_bar is not None:
                 age_ms = max(0.0, (now - last_bar.timestamp()) * 1000.0)
-            healthy = state.get("out_of_order", 0) == 0
+            halted = bool(state.get("halted"))
+            healthy = (not halted) and state.get("out_of_order", 0) == 0
             if age_ms is not None:
                 healthy = healthy and age_ms < max(2 * _INTERVAL_SECONDS.get(state.get("interval") or self._interval, 60) * 1000.0, 30000.0)
             feeds[sym] = {
                 "healthy": healthy,
+                "halted": halted,
+                "halt_reason": str(state.get("halt_reason") or ""),
                 "last_bar_ts": last_bar.isoformat() if last_bar is not None else "",
                 "lag_ms": float(state.get("lag_ms", 0.0)),
                 "gap_count": int(state.get("gap_count", 0)),
@@ -1065,7 +1338,10 @@ class PriceFeedManager:
                 "interval": state.get("interval", self._interval),
             }
             feed_healthy = feed_healthy and healthy
-        return {"feed_healthy": feed_healthy, "feeds": feeds}
+            any_halted = any_halted or halted
+        if any_halted:
+            feed_healthy = False
+        return {"feed_healthy": feed_healthy, "halted": any_halted, "feeds": feeds}
 
     def get_metrics(self) -> Dict[str, Any]:
         return {
@@ -1076,6 +1352,8 @@ class PriceFeedManager:
                     "lag_ms": float(state.get("lag_ms", 0.0)),
                     "gap_count": int(state.get("gap_count", 0)),
                     "out_of_order": int(state.get("out_of_order", 0)),
+                    "halted": bool(state.get("halted")),
+                    "halt_reason": str(state.get("halt_reason") or ""),
                 }
                 for sym, state in self._feed_state.items()
             }

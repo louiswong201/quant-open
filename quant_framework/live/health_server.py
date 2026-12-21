@@ -31,6 +31,7 @@ class HealthCheckServer:
             "open_positions": 0,
             "margin_ratio": 1.0,
             "kill_switch_active": False,
+            "halted": False,
         }
         data = dict(self._health_provider())
         for k, v in defaults.items():

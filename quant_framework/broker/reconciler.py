@@ -31,6 +31,7 @@ class PositionReconciler:
         self._interval = interval_seconds
         self._halted = False
         self._halt_reason = ""
+        self._halt_internal_snapshot: Dict[str, float] = {}
         self._history: List[Dict] = []
 
     @property
@@ -46,6 +47,48 @@ class PositionReconciler:
         """Operator manually clears halt after investigating mismatch."""
         self._halted = False
         self._halt_reason = ""
+        self._halt_internal_snapshot = {}
+
+    def _critical_position_mismatch(
+        self,
+        internal_positions: Dict[str, Any],
+        exchange_positions: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        critical: List[Dict[str, Any]] = []
+        all_symbols = set(exchange_positions) | set(internal_positions)
+        for sym in all_symbols:
+            ex_qty = float(exchange_positions.get(sym, 0.0) or 0.0)
+            in_qty = float(internal_positions.get(sym, 0.0) or 0.0)
+            if abs(ex_qty - in_qty) <= 1e-8:
+                continue
+            ref = max(abs(ex_qty), abs(in_qty), 1e-12)
+            if abs(ex_qty - in_qty) / ref >= 0.05:
+                critical.append({
+                    "symbol": sym,
+                    "exchange": ex_qty,
+                    "internal": in_qty,
+                    "diff": ex_qty - in_qty,
+                })
+        return critical
+
+    async def recover_if_aligned(self) -> bool:
+        """Explicit recovery after the books match.
+
+        ``reconcile()`` never clears a latched halt on its own. Call this
+        after investigating, or ``clear_halt()`` for an operator override.
+        Brokers that overwrite the local book on ``sync_positions()`` are
+        compared against the snapshot taken when the halt latched.
+        """
+        if not self._halted:
+            return True
+        internal_positions = dict(self._halt_internal_snapshot) or self._broker.get_positions()
+        exchange_positions = await self._broker.sync_positions()
+        if self._critical_position_mismatch(internal_positions, exchange_positions):
+            logger.warning("Reconciler recovery refused: books still mismatched")
+            return False
+        logger.warning("Reconciler recovered: discrepancy cleared after explicit check")
+        self.clear_halt()
+        return True
 
     async def run(self) -> None:
         consecutive_errors = 0
@@ -71,10 +114,8 @@ class PositionReconciler:
                             pass
 
     async def reconcile(self) -> None:
-        if self._halted and hasattr(self, '_halt_retry_remaining') and self._halt_retry_remaining > 0:
-            self._halt_retry_remaining -= 1
-            logger.info("Auto-retrying reconciliation (%d retries left)", self._halt_retry_remaining)
-            self._halted = False
+        # Halt stays latched until clear_halt() or recover_if_aligned().
+        # Do not auto-clear at the start of the next pass.
         # CRITICAL: Snapshot internal positions BEFORE sync_positions() overwrites them.
         # Previous bug: sync_positions() updates _positions in-place, so reading
         # get_positions() after sync always returns exchange data → reconciler was a no-op.
@@ -115,7 +156,9 @@ class PositionReconciler:
                 self._halted = True
                 self._halt_reason = f"Position mismatch: {critical}"
                 self._halt_time = time.time()
-                self._halt_retry_remaining = 3
+                self._halt_internal_snapshot = {
+                    str(sym): float(qty) for sym, qty in internal_positions.items()
+                }
                 if self._alert:
                     msg = f"CRITICAL position mismatch — manual review required: {critical}"
                     if hasattr(self._alert, "send"):

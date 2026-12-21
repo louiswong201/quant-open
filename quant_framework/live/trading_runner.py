@@ -30,7 +30,7 @@ from .events import InMemoryEventBus
 from .kill_switch import KillSwitch
 from .kernel_adapter import KernelAdapter, MultiTFAdapter
 from .price_feed import BarEvent, PriceFeedManager, TickEvent
-from .risk import RiskManagedBroker
+from .risk import RiskManagedBroker, is_risk_reducing
 from .runtime_slo import LiveRuntimeSLO, RuntimeMetrics
 from .trade_journal import TradeJournal
 
@@ -178,6 +178,9 @@ class TradingRunner:
 
         self._feed.on_bar(self._on_bar)
         self._feed.on_tick(self._on_tick)
+        halt_hook = getattr(self._feed, "on_halt", None)
+        if callable(halt_hook):
+            halt_hook(self._on_feed_halt)
         self._take_equity_snapshot()
 
         sl = self._bt_config.stop_loss_pct if self._bt_config else None
@@ -316,6 +319,11 @@ class TradingRunner:
         if self._reconciler is not None and self._reconciler.is_halted:
             logger.warning("Order rejected: position reconciler halted (%s)", self._reconciler.halt_reason)
             return {"status": "rejected", "reason": f"reconciler_halt: {self._reconciler.halt_reason}"}
+        # Gap halt: stop opening risk; closes and stop-losses still go through.
+        symbol = str(signal.get("symbol") or "")
+        if self._feed_is_halted(symbol) and not is_risk_reducing(signal, self._broker.get_positions()):
+            logger.warning("Order rejected: market-data feed halted for %s", symbol or "?")
+            return {"status": "rejected", "reason": "feed_halt"}
         # One id per intent: a resubmission of this signal is recognised by
         # the exchange adapter instead of becoming a second order.
         signal.setdefault("client_order_id", f"qf-{uuid.uuid4().hex[:24]}")
@@ -903,6 +911,36 @@ class TradingRunner:
         else:
             coro.close()
 
+    def _feed_is_halted(self, symbol: Optional[str] = None) -> bool:
+        checker = getattr(self._feed, "is_halted", None)
+        if callable(checker):
+            try:
+                return bool(checker(symbol) if symbol else checker())
+            except TypeError:
+                return bool(checker())
+        health = self._safe_feed_health()
+        if health.get("halted"):
+            if not symbol:
+                return True
+            feeds = health.get("feeds") or {}
+            for key, info in feeds.items():
+                if not info.get("halted"):
+                    continue
+                if key == symbol or str(key).startswith(f"{symbol}:"):
+                    return True
+            return False
+        return False
+
+    def _on_feed_halt(self, key: str, reason: str) -> None:
+        logger.critical("Market-data halt on %s: %s", key, reason)
+        if self._alert_manager is not None:
+            self._schedule(self._alert_manager.send(
+                "CRITICAL",
+                "MARKET DATA HALT",
+                f"{key}: {reason}\nNew opens blocked; closes and stop-losses still allowed. "
+                "Resume after the gap is filled or an operator confirms.",
+            ))
+
     def _on_circuit_breaker_trip(self, reason: str) -> None:
         cb = self._circuit_breaker()
         flatten = bool(getattr(getattr(cb, "config", None), "flatten_on_trip", False))
@@ -1415,8 +1453,16 @@ class TradingRunner:
         broker_summary = self._broker.get_account_summary()
         positions = self._broker.get_positions()
         metrics_health = self._runtime_metrics.health()
+        feed_halted = bool(feed_health.get("halted")) or any(
+            bool(info.get("halted")) for info in (feed_health.get("feeds") or {}).values()
+        )
+        reconciler_halted = bool(self._reconciler is not None and self._reconciler.is_halted)
+        feed_healthy = bool(feed_health.get("feed_healthy", False)) and not feed_halted
         return {
-            "feed_healthy": bool(feed_health.get("feed_healthy", False)),
+            "feed_healthy": feed_healthy,
+            "halted": feed_halted or reconciler_halted,
+            "feed_halted": feed_halted,
+            "reconciler_halted": reconciler_halted,
             "broker_connected": True,
             "open_positions": len([qty for qty in positions.values() if abs(float(qty)) > 1e-12]),
             "margin_ratio": float(getattr(self._broker, "get_margin_ratio", lambda: 1.0)()),
@@ -1429,10 +1475,21 @@ class TradingRunner:
 
     def get_metrics(self) -> Dict[str, Any]:
         broker_summary = self._broker.get_account_summary()
+        feed_health = self._safe_feed_health()
+        feed_metrics = self._safe_feed_metrics().get("feed", {})
+        feed_halted = bool(feed_health.get("halted")) or any(
+            bool(info.get("halted")) for info in feed_metrics.values()
+        ) or any(
+            bool(info.get("halted")) for info in (feed_health.get("feeds") or {}).values()
+        )
+        reconciler_halted = bool(self._reconciler is not None and self._reconciler.is_halted)
         return {
             **self._runtime_metrics.summary(),
             "journal": self._journal.get_write_metrics(),
-            "feed": self._safe_feed_metrics().get("feed", {}),
+            "halted": feed_halted or reconciler_halted,
+            "feed_halted": feed_halted,
+            "reconciler_halted": reconciler_halted,
+            "feed": feed_metrics,
             "event_bus": self._event_bus.summary() if self._event_bus is not None else {},
             "feature_set_version": self._feature_engine.feature_set_version,
             "feature_snapshots": self._feature_snapshots,
@@ -1478,7 +1535,7 @@ class TradingRunner:
                 return getter()
             except Exception:
                 logger.debug("feed health provider failed", exc_info=True)
-        return {"feed_healthy": True, "feeds": {}}
+        return {"feed_healthy": True, "halted": False, "feeds": {}}
 
     def _safe_feed_metrics(self) -> Dict[str, Any]:
         getter = getattr(self._feed, "get_metrics", None)
