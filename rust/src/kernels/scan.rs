@@ -60,7 +60,7 @@ pub fn scan_strategy(
     o: &[f64],
     h: &[f64],
     l: &[f64],
-    cp: &CostParams,
+    cp: &CostParams<'_>,
 ) -> ScanResult {
     scan_grid(param_grid.len(), |k| strategy.evaluate(c, o, h, l, &param_grid[k], cp))
 }

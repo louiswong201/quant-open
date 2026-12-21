@@ -457,10 +457,15 @@ def _deploy(tr, pfrac):
 
 
 
-def _fx_lev(pend, pos, ep, oi, tr, sb, ss, cm, lev, daily_cost, dc_short, pfrac):
+def _fx_lev(pend, pos, ep, oi, tr, sb, ss, cm, lev, daily_cost, dc_short, pfrac,
+            funding_rate=None):
     if pos != 0:
         deployed = _deploy(tr, pfrac)
-        cost = deployed * daily_cost
+        if funding_rate is None:
+            cost = deployed * daily_cost
+        else:
+            # Historical: long pays a positive rate, short receives it.
+            cost = deployed * lev * float(funding_rate) * (1.0 if pos > 0 else -1.0)
         if pos < 0:
             cost += deployed * dc_short
         tr -= cost
@@ -552,7 +557,8 @@ def _close_pos(pos, ep, tr, c_last, sb, ss, cm, lev, pfrac):
 
 
 
-def _equity_from_fused_positions(fused_pos, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip):
+def _equity_from_fused_positions(fused_pos, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip,
+                               funding=None):
     """Compute equity from a pre-computed fused position series.
 
     fused_pos[i] is the target position decided after bar i; execution
@@ -585,7 +591,9 @@ def _equity_from_fused_positions(fused_pos, c, o, h, l, sb, ss, cm, lev, dc, dc_
         else:
             pend = 0
 
-        pos, ep, tr, tc, liq = _fx_lev(pend, pos, ep, o[i], tr, sb, ss, cm, lev, dc, dc_short, pfrac)
+        fr = None if funding is None else float(funding[i])
+        pos, ep, tr, tc, liq = _fx_lev(pend, pos, ep, o[i], tr, sb, ss, cm, lev, dc, dc_short, pfrac,
+                                      funding_rate=fr)
         nt += tc
 
         if liq:
@@ -655,11 +663,12 @@ def config_to_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
       therefore never grow position size (no compounding above initial
       equity) while losses shrink it.  With ``auto_scale_position_fraction``
       and ``position_fraction == 1``, ``pfrac`` comes from ``POSITION_FRAC``.
-    * Funding ``dc``: every bar a position is open, long or short, pays
-      ``deployed * dc``, a constant rate (``daily_funding_rate``) on notional —
-      real perp funding varies in sign and size.  With
-      ``funding_leverage_scaling`` a ``1 + 0.02 * lev`` surcharge is added
-      (``scale_funding_for_leverage``).
+    * Funding: default crypto research uses a per-bar historical rate,
+      signed by position (long pays a positive rate, short receives it).
+      ``funding_mode='constant_unsigned'`` keeps the old stress in ``dc``:
+      every bar a position is open, long or short, pays ``deployed * dc``.
+      With ``funding_leverage_scaling`` a ``1 + 0.02 * lev`` surcharge is
+      added (``scale_funding_for_leverage``).
     * Borrow ``dc_short``: shorts also pay ``short_borrow_rate_annual``
       per bar on notional (``borrow_rates_by_symbol`` is not used).
     * Stop ``sl``: after the open fill, a position whose *leveraged* loss at
@@ -678,10 +687,14 @@ def config_to_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
     cm = 0.5 * (config.effective_commission_pct_buy + config.effective_commission_pct_sell)
 
     bpd = getattr(config, "bars_per_day", 1.0)
-    if config.funding_leverage_scaling:
+    funding_mode = getattr(config, "funding_mode", "constant_unsigned")
+    if funding_mode == "historical":
+        dc = 0.0
+    elif config.funding_leverage_scaling:
         dc = scale_funding_for_leverage(config.daily_funding_rate, lev, bpd)
     else:
         dc = config.daily_funding_rate / bpd * lev if bpd > 0 else config.daily_funding_rate * lev
+    dc *= float(getattr(config, "funding_scale", 1.0))
     bpy = getattr(config, "bars_per_year", 252.0)
     dc_short = config.short_borrow_rate_annual / bpy * lev if bpy > 0 else 0.0
 
@@ -698,6 +711,8 @@ def config_to_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
         "sb": sb, "ss": ss, "cm": cm, "lev": lev,
         "dc": dc, "dc_short": dc_short, "sl": sl, "pfrac": pfrac, "sl_slip": sl_slip,
         "bars_per_year": bpy,
+        "funding_mode": funding_mode,
+        "funding_scale": float(getattr(config, "funding_scale", 1.0)),
     }
 
 

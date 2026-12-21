@@ -131,12 +131,18 @@ def load_csv(path: str) -> pd.DataFrame:
 
 def df_to_arrays(df: pd.DataFrame) -> Dict[str, np.ndarray]:
     """Extract contiguous float64 arrays for kernel dispatch."""
-    return {
+    out = {
         "c": np.ascontiguousarray(df["close"].values, dtype=np.float64),
         "o": np.ascontiguousarray(df["open"].values, dtype=np.float64),
         "h": np.ascontiguousarray(df["high"].values, dtype=np.float64),
         "l": np.ascontiguousarray(df["low"].values, dtype=np.float64),
     }
+    if "funding_rate" in df.columns:
+        rates = np.ascontiguousarray(df["funding_rate"].values, dtype=np.float64)
+        if not np.isfinite(rates).all():
+            raise ValueError("funding_rate contains NaN/Inf")
+        out["funding"] = rates
+    return out
 
 
 def bh_return(c: np.ndarray) -> float:
@@ -450,6 +456,11 @@ def _kernel_cost_args(costs: Dict[str, float]) -> Tuple[tuple, Dict[str, float]]
     return positional, keyword
 
 
+def _slice_funding(D: Dict[str, np.ndarray], sl) -> Optional[np.ndarray]:
+    fr = D.get("funding")
+    return None if fr is None else fr[sl]
+
+
 def wf_fit(
     strategy: str,
     D: Dict[str, np.ndarray],
@@ -466,12 +477,14 @@ def wf_fit(
     fits = []
     for tr_end, va_start, va_end, _te_end in splits:
         res = scan_all_kernels(c[:tr_end], o[:tr_end], h[:tr_end], l[:tr_end],
-                               config, strategies=[strategy]).get(strategy)
+                               config, strategies=[strategy],
+                               funding=_slice_funding(D, slice(0, tr_end))).get(strategy)
         if res is None or res["params"] is None:
             fits.append(WindowFit(None, True))
             continue
         va_r, _, _ = eval_kernel(strategy, res["params"], c[va_start:va_end], o[va_start:va_end],
-                                 h[va_start:va_end], l[va_start:va_end], *pos, **kw)
+                                 h[va_start:va_end], l[va_start:va_end], *pos, **kw,
+                                 funding=_slice_funding(D, slice(va_start, va_end)))
         tr_r = res["ret"]
         fits.append(WindowFit(res["params"], bool(tr_r > 20.0 and va_r < -tr_r * 0.5)))
     return fits
@@ -504,7 +517,8 @@ def wf_oos_equity(
         else:
             _r, _d, nt, seg, _f, _p = eval_kernel_detailed(
                 strategy, fit.params, c[te_start:te_end], o[te_start:te_end],
-                h[te_start:te_end], l[te_start:te_end], *pos, **kw)
+                h[te_start:te_end], l[te_start:te_end], *pos, **kw,
+                funding=_slice_funding(D, slice(te_start, te_end)))
             n_trades += int(nt)
         seg = np.asarray(seg, dtype=np.float64)
         normed = seg / max(seg[0], 1e-10) * level
@@ -545,7 +559,7 @@ def frozen_eval_equity(
     Indicators warm up on bars strictly before each test start.  Params are
     never re-searched and windows are never re-gated on evaluation data.
     """
-    kernel_kw = _kernel_kwargs(config_to_kernel_costs(config))
+    kernel_kw = _kernel_kwargs(config_to_kernel_costs(config), D.get("funding"))
     c, o, h, l = D["c"], D["o"], D["h"], D["l"]
     parts: List[np.ndarray] = []
     index: List[pd.DatetimeIndex] = []
@@ -835,6 +849,7 @@ def scale_costs(config: BacktestConfig, k: float) -> BacktestConfig:
         slippage_bps_buy=config.slippage_bps_buy * k,
         slippage_bps_sell=config.slippage_bps_sell * k,
         daily_funding_rate=config.daily_funding_rate * k,
+        funding_scale=config.funding_scale * k,
         short_borrow_rate_annual=config.short_borrow_rate_annual * k,
         stop_loss_slippage_pct=config.stop_loss_slippage_pct * k,
     )
@@ -856,6 +871,8 @@ def describe_kernel_costs(config: BacktestConfig) -> Dict[str, float]:
         "slip_buy_bps": (co["sb"] - 1.0) * 1e4,
         "slip_sell_bps": (1.0 - co["ss"]) * 1e4,
         "funding_per_bar": co["dc"],
+        "funding_mode": co.get("funding_mode", "constant_unsigned"),
+        "funding_scale": co.get("funding_scale", 1.0),
         "borrow_per_bar": co["dc_short"],
         "stop_slip": co["sl_slip"],
     }
@@ -1227,14 +1244,16 @@ def phase6_report(
       f"(maker {config.commission_pct_maker*1e4:.1f}bps / taker {config.commission_pct_taker*1e4:.1f}bps, "
       f"maker_ratio={config.maker_ratio:.0%})")
     w(f"- **Slippage**: {config.slippage_bps_buy:.1f}bps × sqrt(leverage)")
-    w(f"- **Funding**: {config.daily_funding_rate*100:.3f}%/day charged every bar on notional, "
-      f"long and short alike")
+    w(f"- **Funding**: historical USDT-M rates on each bar, signed by position "
+      f"(long pays a positive rate, short receives it). "
+      f"Constant {config.daily_funding_rate*100:.3f}%/day both-sides is a named stress, "
+      f"not the crypto() default.")
     w(f"- **Stop-Loss**: {config.stop_loss_pct if config.stop_loss_pct else 'None'}")
     w(f"")
     w(f"### Disclaimers")
     w(f"- Past performance does not guarantee future results")
     w(f"- Evaluation-span results may still overstate live performance due to execution slippage variance")
-    w(f"- Funding rates are assumed constant; real rates fluctuate with market sentiment")
+    w(f"- Research bars are USDT-M perpetual klines with historical funding mapped onto each bar")
     w(f"- Data covers {list(audit.values())[0]['date_range'] if audit else 'N/A'}")
     w(f"")
 
@@ -1424,6 +1443,11 @@ def main(argv: Optional[List[str]] = None):
         if len(df) < 200:
             logger.warning(f"  {sym}: only {len(df)} bars, skipping (need >= 200)")
             continue
+        if "funding_rate" not in df.columns:
+            raise SystemExit(
+                f"{csv_path} has no funding_rate column. Re-download USDT-M bars with "
+                f"examples/download_multi_tf_data.py (fail-closed)."
+            )
         dfs[sym] = df
         data_arrays[sym] = df_to_arrays(df)
         dates[sym] = pd.DatetimeIndex(df["date"])

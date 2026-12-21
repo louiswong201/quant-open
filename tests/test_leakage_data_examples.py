@@ -63,8 +63,15 @@ class TestBinanceDownload:
     def test_still_forming_kline_is_dropped(self, dl, monkeypatch):
         now_ms = int(pd.Timestamp.now(tz="UTC").value // 1_000_000)
         payload = _klines(now_ms)
-        monkeypatch.setattr(dl.requests, "get", lambda url, params=None, timeout=None: _Resp(200, payload))
+        seen = []
+
+        def fake_get(url, params=None, timeout=None):
+            seen.append(url)
+            return _Resp(200, payload)
+
+        monkeypatch.setattr(dl.requests, "get", fake_get)
         df = dl.download_binance("BTCUSDT", "1h", 1)
+        assert seen and "/fapi/v1/klines" in seen[0]
 
         assert len(df) == len(payload) - 1
         last_close = df["date"].iloc[-1] + pd.Timedelta(hours=1)
@@ -76,18 +83,18 @@ class TestBinanceDownload:
         hosts = []
 
         def fake_get(url, params=None, timeout=None):
-            hosts.append(url.split("/api/")[0])
-            if "api.binance.com" in url:
+            hosts.append(url.split("/fapi/")[0] if "/fapi/" in url else url.split("/api/")[0])
+            if "fapi.binance.com" in url:
                 return _Resp(451, {"code": 0, "msg": "Service unavailable from a restricted location"})
             return _Resp(200, payload)
 
         monkeypatch.setattr(dl.requests, "get", fake_get)
         if hasattr(dl, "BINANCE_HOSTS"):
-            monkeypatch.setattr(dl, "BINANCE_HOSTS", ["https://api.binance.com", "https://data-api.binance.vision"])
+            monkeypatch.setattr(dl, "BINANCE_HOSTS", ["https://fapi.binance.com", "https://www.binance.com"])
         df = dl.download_binance("BTCUSDT", "1h", 1)
 
         assert not df.empty
-        assert hosts[-1] == "https://data-api.binance.vision"
+        assert hosts[-1] == "https://www.binance.com"
 
     def test_other_http_errors_still_raise(self, dl, monkeypatch):
         monkeypatch.setattr(dl.requests, "get", lambda url, params=None, timeout=None: _Resp(500))

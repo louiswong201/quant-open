@@ -88,7 +88,7 @@ pub fn eval_kernel_path(
     name: &str,
     params: &[f64],
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams,
+    cp: &CostParams<'_>,
 ) -> ((f64, f64, i64), PathRecord) {
     let mut rec = PathRecord::new(c.len());
     let res = eval_kernel(name, params, c, o, h, l, cp, &mut rec);
@@ -102,7 +102,7 @@ pub fn generate_targets(
     name: &str,
     params: &[f64],
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams,
+    cp: &CostParams<'_>,
 ) -> Vec<i8> {
     eval_kernel_path(name, params, c, o, h, l, cp).1.target
 }
@@ -112,7 +112,7 @@ pub fn eval_kernel<R: Recorder>(
     name: &str,
     params: &[f64],
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams,
+    cp: &CostParams<'_>,
     rec: &mut R,
 ) -> (f64, f64, i64) {
     match name {

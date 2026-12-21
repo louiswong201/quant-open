@@ -41,11 +41,41 @@ fn ohlc<'a>(
 fn cost_params(
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
-) -> PyResult<CostParams> {
+) -> PyResult<CostParams<'static>> {
     if [sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip].iter().any(|v| v.is_nan()) {
         return Err(PyValueError::new_err("cost parameters must not be NaN"));
     }
-    Ok(CostParams { sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip })
+    Ok(CostParams { sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip, funding: None })
+}
+
+fn attach_funding<'a>(
+    mut cp: CostParams<'a>,
+    funding: Option<&'a [f64]>,
+    n: usize,
+) -> PyResult<CostParams<'a>> {
+    if let Some(rates) = funding {
+        if rates.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "funding has {} entries, expected one per bar ({})",
+                rates.len(), n
+            )));
+        }
+        if rates.iter().any(|v| !v.is_finite()) {
+            return Err(PyValueError::new_err("funding rates must be finite"));
+        }
+        cp.funding = Some(rates);
+        cp.dc = 0.0;
+    }
+    Ok(cp)
+}
+
+fn funding_view<'a>(
+    funding: &'a Option<PyReadonlyArray1<'a, f64>>,
+) -> PyResult<Option<&'a [f64]>> {
+    match funding {
+        None => Ok(None),
+        Some(arr) => Ok(Some(contiguous(arr, "funding")?)),
+    }
 }
 
 fn kernel_params(name: &str, params: &[f64]) -> PyResult<()> {
@@ -81,7 +111,7 @@ fn signal_slice<'a>(signals: &'a PyReadonlyArray1<'_, i8>, n: usize) -> PyResult
 // =====================================================================
 
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn eval_kernel(
     name: &str,
     params: Vec<f64>,
@@ -91,9 +121,14 @@ fn eval_kernel(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(f64, f64, i64)> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     kernel_params(name, &params)?;
     Ok(kernels::dispatch::eval_kernel(name, &params, c_s, o_s, h_s, l_s, &cp, &mut NoRecord))
 }
@@ -181,7 +216,7 @@ fn rust_stochastic_k<'py>(py: Python<'py>, high: PyReadonlyArray1<f64>, low: PyR
 /// Without cost arguments the kernel runs frictionless at 1x with the portfolio
 /// stop disabled; pass costs to get the targets of that exact backtest.
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn generate_signals<'py>(
     py: Python<'py>,
     name: &str,
@@ -192,9 +227,14 @@ fn generate_signals<'py>(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<Bound<'py, PyArray1<i8>>> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     kernel_params(name, &params)?;
     let targets = kernels::dispatch::generate_targets(name, &params, c_s, o_s, h_s, l_s, &cp);
     Ok(PyArray1::from_vec_bound(py, targets))
@@ -203,7 +243,7 @@ fn generate_signals<'py>(
 /// Execute a pre-computed signal array through the unified cost model.
 /// Returns (return_pct, max_dd_pct, trade_count).
 #[pyfunction]
-#[pyo3(signature = (signals, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (signals, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn execute_signals_py(
     signals: PyReadonlyArray1<i8>,
     c: PyReadonlyArray1<f64>,
@@ -212,16 +252,21 @@ fn execute_signals_py(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(f64, f64, i64)> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     let sig = signal_slice(&signals, c_s.len())?;
     Ok(kernels::helpers::execute_signals(sig, c_s, o_s, h_s, l_s, &cp, &mut NoRecord))
 }
 
 /// Alias of `eval_kernel`, kept for backward compatibility.
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn eval_unified(
     name: &str,
     params: Vec<f64>,
@@ -231,8 +276,9 @@ fn eval_unified(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(f64, f64, i64)> {
-    eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)
+    eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip, funding)
 }
 
 // =====================================================================
@@ -320,7 +366,7 @@ impl RollingBuffer {
 /// Built-ins are scored with the coupled kernel, i.e. exactly `eval_kernel`.
 /// Returns (best_idx, best_score, best_ret, best_dd, best_nt, count).
 #[pyfunction]
-#[pyo3(signature = (name, param_grid, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, param_grid, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn scan_strategy_py(
     name: &str,
     param_grid: Vec<Vec<f64>>,
@@ -330,9 +376,14 @@ fn scan_strategy_py(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(usize, f64, f64, f64, i64, usize)> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     for p in &param_grid {
         registered_params(name, p)?;
     }
@@ -346,7 +397,7 @@ fn scan_strategy_py(
 /// Execute signals with detailed output (equity curve + position array).
 /// Returns (equity_array, return_pct, max_dd_pct, trade_count, position_array).
 #[pyfunction]
-#[pyo3(signature = (signals, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (signals, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn execute_signals_detailed_py<'py>(
     py: Python<'py>,
     signals: PyReadonlyArray1<i8>,
@@ -356,9 +407,14 @@ fn execute_signals_detailed_py<'py>(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, f64, f64, i64, Bound<'py, PyArray1<i32>>)> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     let sig = signal_slice(&signals, c_s.len())?;
     let mut rec = PathRecord::new(c_s.len());
     let (ret, mdd, nt) = kernels::helpers::execute_signals(sig, c_s, o_s, h_s, l_s, &cp, &mut rec);
@@ -376,7 +432,7 @@ fn execute_signals_detailed_py<'py>(
 /// `generate_signals` for the meaning of the optional cost arguments).
 /// Returns numpy array of i8: 1=long, -1=short, 0=flat.
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn generate_signals_v2<'py>(
     py: Python<'py>,
     name: &str,
@@ -387,9 +443,14 @@ fn generate_signals_v2<'py>(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<Bound<'py, PyArray1<i8>>> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     registered_params(name, &params)?;
     let targets = kernels::trait_strategy::with_strategy(name, |s| {
         s.generate_targets(c_s, o_s, h_s, l_s, &params, &cp)
@@ -407,7 +468,7 @@ fn list_strategies() -> Vec<String> {
 /// Target position decided at the last bar's close, i.e. what the backtest
 /// holds from the next open. Optional costs as in `generate_signals`.
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, *, sb=1.0, ss=1.0, cm=0.0, lev=1.0, dc=0.0, dc_short=0.0, sl=f64::INFINITY, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn live_signal(
     name: &str,
     params: Vec<f64>,
@@ -417,9 +478,14 @@ fn live_signal(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<i8> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     registered_params(name, &params)?;
     kernels::trait_strategy::with_strategy(name, |s| {
         s.generate_targets(c_s, o_s, h_s, l_s, &params, &cp).last().copied().unwrap_or(0)
@@ -430,7 +496,7 @@ fn live_signal(
 /// One coupled kernel run with its per-bar path.
 /// Returns (ret, dd, nt, equity_array, position_array); equity[-1] == 1 + ret/100.
 #[pyfunction]
-#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0))]
+#[pyo3(signature = (name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None))]
 fn eval_kernel_detailed_py<'py>(
     py: Python<'py>,
     name: &str,
@@ -441,9 +507,14 @@ fn eval_kernel_detailed_py<'py>(
     l: PyReadonlyArray1<f64>,
     sb: f64, ss: f64, cm: f64, lev: f64, dc: f64,
     dc_short: f64, sl: f64, pfrac: f64, sl_slip: f64,
+    funding: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<(f64, f64, i64, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i32>>)> {
-    let cp = cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?;
     let (c_s, o_s, h_s, l_s) = ohlc(&c, &o, &h, &l)?;
+    let cp = attach_funding(
+        cost_params(sb, ss, cm, lev, dc, dc_short, sl, pfrac, sl_slip)?,
+        funding_view(&funding)?,
+        c_s.len(),
+    )?;
     kernel_params(name, &params)?;
     let ((ret, mdd, nt), rec) = kernels::dispatch::eval_kernel_path(name, &params, c_s, o_s, h_s, l_s, &cp);
     Ok((

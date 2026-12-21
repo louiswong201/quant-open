@@ -1,17 +1,22 @@
 #[derive(Clone, Copy)]
-pub struct CostParams {
+pub struct CostParams<'a> {
     pub sb: f64,
     pub ss: f64,
     pub cm: f64,
     pub lev: f64,
+    /// Unsigned constant funding per bar on margin. Used only when
+    /// ``funding`` is ``None`` (named stress: both sides pay).
     pub dc: f64,
     pub dc_short: f64,
     pub sl: f64,
     pub pfrac: f64,
     pub sl_slip: f64,
+    /// Per-bar signed funding rate on notional. ``Some`` selects the
+    /// historical path: long pays a positive rate, short receives it.
+    pub funding: Option<&'a [f64]>,
 }
 
-impl CostParams {
+impl CostParams<'static> {
     /// Frictionless 1x execution with the portfolio stop disabled.
     pub fn neutral() -> Self {
         Self {
@@ -24,6 +29,7 @@ impl CostParams {
             sl: f64::INFINITY,
             pfrac: 1.0,
             sl_slip: 0.0,
+            funding: None,
         }
     }
 }
@@ -65,7 +71,7 @@ impl SimState {
     }
 
     #[inline(always)]
-    pub fn finalize(mut self, c: &[f64], cp: &CostParams) -> (f64, f64, i64) {
+    pub fn finalize(mut self, c: &[f64], cp: &CostParams<'_>) -> (f64, f64, i64) {
         let n = c.len();
         if self.pos == 1 && self.ep > 0.0 {
             let raw = (c[n - 1] * cp.ss * (1.0 - cp.cm)) / (self.ep * (1.0 + cp.cm));
@@ -119,11 +125,19 @@ pub fn fx_lev(
     mut ep: f64,
     oi: f64,
     mut tr: f64,
-    cp: &CostParams,
+    cp: &CostParams<'_>,
+    bar_i: usize,
 ) -> (i32, f64, f64, i64, bool) {
     if pos != 0 {
         let deployed = deploy(tr, cp.pfrac);
-        let mut cost = deployed * cp.dc;
+        let mut cost = if let Some(rates) = cp.funding {
+            // Historical perp funding: rate is on notional. Long pays a
+            // positive rate, short receives it; a negative rate reverses.
+            let rate = if bar_i < rates.len() { rates[bar_i] } else { 0.0 };
+            deployed * cp.lev * rate * (pos as f64)
+        } else {
+            deployed * cp.dc
+        };
         if pos < 0 {
             cost += deployed * cp.dc_short;
         }
@@ -178,7 +192,7 @@ pub fn sl_exit(
     oi: f64,
     hi: f64,
     li: f64,
-    cp: &CostParams,
+    cp: &CostParams<'_>,
 ) -> (i32, f64, f64, i64) {
     if pos == 0 || ep <= 0.0 {
         return (pos, ep, tr, 0);
@@ -211,7 +225,7 @@ pub fn sl_exit(
 
 /// Mark-to-market equity with leverage.
 #[inline(always)]
-pub fn mtm_lev(pos: i32, tr: f64, ci: f64, ep: f64, cp: &CostParams) -> f64 {
+pub fn mtm_lev(pos: i32, tr: f64, ci: f64, ep: f64, cp: &CostParams<'_>) -> f64 {
     let deployed = deploy(tr, cp.pfrac);
     if pos == 1 && ep > 0.0 {
         let raw = (ci * cp.ss * (1.0 - cp.cm)) / (ep * (1.0 + cp.cm));
@@ -239,14 +253,14 @@ pub fn mtm_lev(pos: i32, tr: f64, ci: f64, ep: f64, cp: &CostParams) -> f64 {
 /// Observer called once per processed bar, after that bar's decision.
 /// `NoRecord` compiles to nothing, so un-instrumented runs stay as fast as before.
 pub trait Recorder {
-    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams);
+    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams<'_>);
 }
 
 pub struct NoRecord;
 
 impl Recorder for NoRecord {
     #[inline(always)]
-    fn bar(&mut self, _i: usize, _st: &SimState, _ci: f64, _cp: &CostParams) {}
+    fn bar(&mut self, _i: usize, _st: &SimState, _ci: f64, _cp: &CostParams<'_>) {}
 }
 
 /// Per-bar path of one run: equity marked at bar i's close, executed position
@@ -278,7 +292,7 @@ impl PathRecord {
 
 impl Recorder for PathRecord {
     #[inline(always)]
-    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams) {
+    fn bar(&mut self, i: usize, st: &SimState, ci: f64, cp: &CostParams<'_>) {
         self.equity[i] = mtm_lev(st.pos, st.tr, ci, st.ep, cp);
         self.position[i] = st.pos;
         self.target[i] = st.target() as i8;
@@ -298,7 +312,7 @@ impl Recorder for PathRecord {
 #[inline(always)]
 pub fn run_bars<R, F>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    start: usize, cp: &CostParams, rec: &mut R, mut decide: F,
+    start: usize, cp: &CostParams<'_>, rec: &mut R, mut decide: F,
 ) -> (f64, f64, i64)
 where
     R: Recorder,
@@ -307,7 +321,7 @@ where
     let mut st = SimState::new();
     for i in start..c.len() {
         let filled = st.pend;
-        if !process_bar(&mut st, o[i], h[i], l[i], c[i], cp) {
+        if !process_bar(&mut st, o[i], h[i], l[i], c[i], cp, i) {
             decide(i, &mut st, filled);
         }
         rec.bar(i, &st, c[i], cp);
@@ -340,7 +354,7 @@ fn order_for(target: i32, pos: i32) -> i32 {
 pub fn execute_signals<R: Recorder>(
     signals: &[i8],
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    cp: &CostParams, rec: &mut R,
+    cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < 2 || signals.len() != n {
@@ -349,7 +363,7 @@ pub fn execute_signals<R: Recorder>(
     let mut st = SimState::new();
     st.pend = order_for(signals[0] as i32, st.pos);
     for i in 1..n {
-        process_bar(&mut st, o[i], h[i], l[i], c[i], cp);
+        process_bar(&mut st, o[i], h[i], l[i], c[i], cp, i);
         st.pend = order_for(signals[i] as i32, st.pos);
         rec.bar(i, &st, c[i], cp);
     }
@@ -375,9 +389,10 @@ pub fn process_bar(
     hi: f64,
     li: f64,
     ci: f64,
-    cp: &CostParams,
+    cp: &CostParams<'_>,
+    bar_i: usize,
 ) -> bool {
-    let (pos, ep, tr, tc, liq) = fx_lev(st.pend, st.pos, st.ep, oi, st.tr, cp);
+    let (pos, ep, tr, tc, liq) = fx_lev(st.pend, st.pos, st.ep, oi, st.tr, cp, bar_i);
     st.pos = pos;
     st.ep = ep;
     st.tr = tr;

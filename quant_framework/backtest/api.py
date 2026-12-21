@@ -149,6 +149,16 @@ def _parse_data(data) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     raise TypeError(f"data must be a dict or DataFrame, got {type(data)}")
 
 
+def _parse_funding(data):
+    if isinstance(data, pd.DataFrame) and "funding_rate" in data.columns:
+        return np.ascontiguousarray(data["funding_rate"].values, dtype=np.float64)
+    if isinstance(data, dict) and "funding" in data:
+        return np.ascontiguousarray(data["funding"], dtype=np.float64)
+    if isinstance(data, dict) and "funding_rate" in data:
+        return np.ascontiguousarray(data["funding_rate"], dtype=np.float64)
+    return None
+
+
 def _normalize_multi_data(data):
     """Normalize user data input to {sym: {c,o,h,l}} format."""
     if isinstance(data, pd.DataFrame):
@@ -166,7 +176,11 @@ def _normalize_multi_data(data):
             out = {}
             for sym, df in data.items():
                 c, o, h, l = _parse_data(df)
-                out[sym] = {"c": c, "o": o, "h": h, "l": l}
+                packed = {"c": c, "o": o, "h": h, "l": l}
+            fr = _parse_funding(df)
+            if fr is not None:
+                packed["funding"] = fr
+            out[sym] = packed
             return out, list(data.keys())
 
     raise TypeError(f"data must be a dict or DataFrame, got {type(data)}")
@@ -293,9 +307,10 @@ def backtest(
         raise ValueError("data is required")
 
     c, o, h, l = _parse_data(data)
+    funding = _parse_funding(data)
 
     if detailed:
-        kr = run_kernel_detailed(name, params, c, o, h, l, config)
+        kr = run_kernel_detailed(name, params, c, o, h, l, config, funding=funding)
         return BacktestResult(
             strategy=name, params=params,
             ret_pct=kr.ret_pct, max_dd_pct=kr.max_dd_pct,
@@ -304,7 +319,7 @@ def backtest(
             sharpe=kr.sharpe, sortino=kr.sortino, calmar=kr.calmar,
         )
 
-    kr = run_kernel(name, params, c, o, h, l, config)
+    kr = run_kernel(name, params, c, o, h, l, config, funding=funding)
     return BacktestResult(
         strategy=name, params=params,
         ret_pct=kr.ret_pct, max_dd_pct=kr.max_dd_pct,

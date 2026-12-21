@@ -51,6 +51,7 @@ def _ohlcv_df(n=800, seed=3, start="2024-01-01"):
         "low": np.minimum(open_, close) * 0.996,
         "close": close,
         "volume": rng.uniform(1e3, 2e3, n),
+        "funding_rate": np.zeros(n),
     })
 
 
@@ -99,6 +100,19 @@ def _run_main(monkeypatch, tmp_path, argv):
     monkeypatch.setattr(cb, "phase1_robust_scan", lambda *a, **k: scan)
     monkeypatch.setattr(sys, "argv", ["comprehensive_backtest.py", *argv])
     cb.main()
+
+
+def test_main_requires_funding_rate_column(monkeypatch, tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    df = _ohlcv_df().drop(columns=["funding_rate"])
+    df.to_csv(data_dir / "BTC_4h.csv", index=False)
+    monkeypatch.setattr(cb, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cb, "DATA_4H", str(data_dir))
+    monkeypatch.setattr(cb, "CRYPTO_SYMBOLS", ["BTC"])
+    monkeypatch.setattr(sys, "argv", ["comprehensive_backtest.py", "--fast"])
+    with pytest.raises(SystemExit, match="funding_rate"):
+        cb.main()
 
 
 def test_main_stops_when_nothing_passes(monkeypatch, tmp_path):
@@ -315,7 +329,7 @@ def test_phase4_aligns_sleeves_by_timestamp():
 ])
 def test_cost_scenarios_are_strictly_ordered_in_the_kernel(base):
     sc = {k: config_to_kernel_costs(v) for k, v in cb.cost_scenarios(base).items()}
-    for key in ("cm", "dc", "sl_slip"):
+    for key in ("cm", "dc", "sl_slip", "funding_scale"):
         if sc["base"][key] > 0:
             assert sc["optimistic"][key] < sc["base"][key] < sc["pessimistic"][key], key
     assert sc["optimistic"]["sb"] < sc["base"]["sb"] < sc["pessimistic"]["sb"]

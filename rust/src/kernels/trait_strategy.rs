@@ -39,7 +39,7 @@ pub trait Strategy: Send + Sync {
         h: &[f64],
         l: &[f64],
         params: &[f64],
-        _cp: &CostParams,
+        _cp: &CostParams<'_>,
     ) -> Vec<i8> {
         self.generate_signals(c, o, h, l, params)
     }
@@ -52,7 +52,7 @@ pub trait Strategy: Send + Sync {
         h: &[f64],
         l: &[f64],
         params: &[f64],
-        cp: &CostParams,
+        cp: &CostParams<'_>,
     ) -> (f64, f64, i64) {
         let targets = self.generate_targets(c, o, h, l, params, cp);
         execute_signals(&targets, c, o, h, l, cp, &mut NoRecord)

@@ -2,7 +2,7 @@
 
 A quantitative trading research framework featuring **18 built-in strategies**, a **Rust-accelerated backtest kernel**, **multi-timeframe signal fusion**, **22-check pre-trade risk management**, and **async live/paper trading** with real-time dashboards.
 
-> **Status: research software, not production-grade.** Backtest results depend on simplified execution and cost assumptions (no liquidation model in the kernel, constant funding, spot data for perpetuals, a hindsight-selected universe) that are documented in [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md). Validate any result out of sample and paper trade before risking capital.
+> **Status: research software, not production-grade.** Backtest results depend on simplified execution and cost assumptions (no full liquidation model in the kernel, a hindsight-selected universe) that are documented in [docs/EXECUTION_MODEL.md](docs/EXECUTION_MODEL.md). Validate any result out of sample and paper trade before risking capital.
 
 ## Architecture
 
@@ -85,7 +85,7 @@ Check the install with `python -m pytest` (the test paths come from `pytest.ini`
 python examples/download_multi_tf_data.py
 ```
 
-This writes `data/<interval>/<SYMBOL>_<interval>.csv` (15m, 1h, 4h, 1d) for 9 Binance coins and 6 US stocks, keeping only closed bars. Binance klines come from `api.binance.com`, or from `data-api.binance.vision` where the former answers HTTP 451.
+This writes `data/<interval>/<SYMBOL>_<interval>.csv` (15m, 1h, 4h, 1d) for 9 Binance coins and 6 US stocks, keeping only closed bars. Crypto bars are USDT-M perpetuals from `fapi.binance.com`, or from `www.binance.com` where the former answers HTTP 451, with historical funding in a `funding_rate` column.
 
 ### 4. Run a backtest
 

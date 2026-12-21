@@ -36,6 +36,28 @@ from .trade_journal import TradeJournal
 
 logger = logging.getLogger(__name__)
 
+_FUNDING_HOSTS = ("https://fapi.binance.com", "https://www.binance.com")
+
+
+def _last_perp_funding_rate(symbol: str) -> Optional[float]:
+    """Latest USDT-M funding rate from premiumIndex, or None if unreachable."""
+    import json
+    import urllib.request
+
+    sym = symbol.upper()
+    if not sym.endswith("USDT"):
+        sym = f"{sym}USDT"
+    for host in _FUNDING_HOSTS:
+        url = f"{host}/fapi/v1/premiumIndex?symbol={sym}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "quant-framework/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode())
+            return float(payload["lastFundingRate"])
+        except Exception as e:
+            logger.debug("funding rate fetch failed on %s: %s", host, e)
+    return None
+
 
 class TradingRunner:
     """Async event loop that drives paper/live trading.
@@ -452,12 +474,20 @@ class TradingRunner:
         if apply_fn is None:
             return
 
-        cfg = self._bt_config
-        funding_rate = cfg.daily_funding_rate / 3.0 if cfg and hasattr(cfg, "daily_funding_rate") and cfg.daily_funding_rate else 0.0001 / 3.0
         prices = self._get_prices()
-        cost = apply_fn(prices, funding_rate)
-        if abs(cost) > 0.01:
-            logger.info("Funding applied: $%.2f (rate=%.4f%% per 8h)", cost, funding_rate * 100)
+        total = 0.0
+        applied = False
+        for sym, px in prices.items():
+            rate = _last_perp_funding_rate(sym)
+            if rate is None:
+                continue
+            applied = True
+            total += apply_fn({sym: px}, rate)
+        if not applied:
+            logger.warning("Paper funding skipped: no live USDT-M funding rate")
+            return
+        if abs(total) > 0.01:
+            logger.info("Funding applied: $%.2f", total)
 
     def _update_entry_price(
         self,

@@ -10,7 +10,7 @@ use super::indicators;
 /// MA crossover strategy.
 pub fn bt_ma_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    ma_s: &[f64], ma_l: &[f64], cp: &CostParams, rec: &mut R,
+    ma_s: &[f64], ma_l: &[f64], cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, 1, cp, rec, |i, st, _| {
         let (s0, l0, s1, l1) = (ma_s[i - 1], ma_l[i - 1], ma_s[i], ma_l[i]);
@@ -26,7 +26,7 @@ pub fn bt_ma_ls<R: Recorder>(
 /// RSI strategy.
 pub fn bt_rsi_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    rsi: &[f64], os_v: f64, ob_v: f64, cp: &CostParams, rec: &mut R,
+    rsi: &[f64], os_v: f64, ob_v: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, 1, cp, rec, |i, st, _| {
         let r = rsi[i];
@@ -46,7 +46,7 @@ pub fn bt_rsi_ls<R: Recorder>(
 /// MACD strategy (standalone version computing indicators internally).
 pub fn bt_macd_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    ef: &[f64], es: &[f64], sig_span: usize, cp: &CostParams, rec: &mut R,
+    ef: &[f64], es: &[f64], sig_span: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     let mut ml = vec![0.0; n];
@@ -70,7 +70,7 @@ pub fn bt_macd_ls<R: Recorder>(
 /// Drift strategy.
 pub fn bt_drift_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    lookback: usize, drift_thr: f64, hold_p: usize, cp: &CostParams, rec: &mut R,
+    lookback: usize, drift_thr: f64, hold_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let mut hc: usize = 0;
     run_bars(c, o, h, l, lookback, cp, rec, |i, st, _| {
@@ -93,7 +93,7 @@ pub fn bt_drift_ls<R: Recorder>(
 /// RAMOM strategy.
 pub fn bt_ramom_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    mom_p: usize, vol_p: usize, ez: f64, xz: f64, cp: &CostParams, rec: &mut R,
+    mom_p: usize, vol_p: usize, ez: f64, xz: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, mom_p.max(vol_p), cp, rec, |i, st, _| {
         let prev_r = c[i - mom_p];
@@ -126,7 +126,7 @@ pub fn bt_ramom_ls<R: Recorder>(
 /// Turtle strategy.
 pub fn bt_turtle_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    entry_p: usize, exit_p: usize, atr_p: usize, atr_stop: f64, cp: &CostParams, rec: &mut R,
+    entry_p: usize, exit_p: usize, atr_p: usize, atr_stop: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let aa = indicators::atr(h, l, c, atr_p);
     let start = entry_p.max(exit_p).max(atr_p);
@@ -159,7 +159,7 @@ pub fn bt_turtle_ls<R: Recorder>(
 /// Bollinger Bands strategy.
 pub fn bt_bollinger_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    period: usize, num_std: f64, cp: &CostParams, rec: &mut R,
+    period: usize, num_std: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let ma = indicators::rolling_mean(c, period);
     let sd = indicators::rolling_std(c, period);
@@ -169,7 +169,7 @@ pub fn bt_bollinger_ls<R: Recorder>(
 /// Bollinger with precomputed MA and std.
 pub fn bt_bollinger_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    ma_arr: &[f64], std_arr: &[f64], num_std: f64, period: usize, cp: &CostParams, rec: &mut R,
+    ma_arr: &[f64], std_arr: &[f64], num_std: f64, period: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, period, cp, rec, |i, st, _| {
         let m = ma_arr[i];
@@ -190,7 +190,7 @@ pub fn bt_bollinger_precomp<R: Recorder>(
 /// Keltner Channel strategy.
 pub fn bt_keltner_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    ema_p: usize, atr_p: usize, atr_m: f64, cp: &CostParams, rec: &mut R,
+    ema_p: usize, atr_p: usize, atr_m: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let ea = indicators::ema(c, ema_p);
     let aa = indicators::atr(h, l, c, atr_p);
@@ -201,7 +201,7 @@ pub fn bt_keltner_ls<R: Recorder>(
 pub fn bt_keltner_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     ema_arr: &[f64], atr_arr: &[f64], atr_m: f64,
-    ema_p: usize, atr_p: usize, cp: &CostParams, rec: &mut R,
+    ema_p: usize, atr_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, ema_p.max(atr_p), cp, rec, |i, st, _| {
         let e = ema_arr[i];
@@ -220,7 +220,7 @@ pub fn bt_keltner_precomp<R: Recorder>(
 /// MultiFactor strategy.
 pub fn bt_multifactor_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    rsi_p: usize, mom_p: usize, vol_p: usize, lt: f64, st_thr: f64, cp: &CostParams, rec: &mut R,
+    rsi_p: usize, mom_p: usize, vol_p: usize, lt: f64, st_thr: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let rsi = indicators::rsi_wilder(c, rsi_p);
     let start = rsi_p.max(mom_p).max(vol_p).max(2);
@@ -252,7 +252,7 @@ pub fn bt_multifactor_ls<R: Recorder>(
 pub fn bt_volregime_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     atr_p: usize, vol_thr: f64, ma_s: usize, ma_l: usize, _rsi_p: usize,
-    rsi_os: f64, rsi_ob: f64, cp: &CostParams, rec: &mut R,
+    rsi_os: f64, rsi_ob: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let aa = indicators::atr(h, l, c, atr_p);
     let ra = indicators::rsi_wilder(c, 14);
@@ -266,7 +266,7 @@ pub fn bt_volregime_ls<R: Recorder>(
 pub fn bt_volregime_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     atr_arr: &[f64], rsi_arr: &[f64], ma_s_arr: &[f64], ma_l_arr: &[f64],
-    vol_thr: f64, rsi_os: f64, rsi_ob: f64, start: usize, cp: &CostParams, rec: &mut R,
+    vol_thr: f64, rsi_os: f64, rsi_ob: f64, start: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let mut mode: i32 = 0;
     run_bars(c, o, h, l, start, cp, rec, |i, st, _| {
@@ -302,7 +302,7 @@ pub fn bt_volregime_precomp<R: Recorder>(
 /// MESA strategy.
 pub fn bt_mesa_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    fl: f64, slow_lim: f64, cp: &CostParams, rec: &mut R,
+    fl: f64, slow_lim: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < 40 { return (0.0, 0.0, 0); }
@@ -314,7 +314,7 @@ pub fn bt_mesa_ls<R: Recorder>(
 pub fn bt_mesa_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     _fl: f64, _slow_lim: f64,
-    mama: &[f64], fama: &[f64], cp: &CostParams, rec: &mut R,
+    mama: &[f64], fama: &[f64], cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, 7, cp, rec, |i, st, _| {
         if st.pos == 0 {
@@ -331,7 +331,7 @@ pub fn bt_mesa_precomp<R: Recorder>(
 /// KAMA strategy.
 pub fn bt_kama_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    er_p: usize, fast_sc: usize, slow_sc: usize, atr_sm: f64, atr_p: usize, cp: &CostParams, rec: &mut R,
+    er_p: usize, fast_sc: usize, slow_sc: usize, atr_sm: f64, atr_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < er_p + 2 { return (0.0, 0.0, 0); }
@@ -344,7 +344,7 @@ pub fn bt_kama_ls<R: Recorder>(
 pub fn bt_kama_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     kama_arr: &[f64], atr_arr: &[f64], atr_sm: f64,
-    er_p: usize, atr_p: usize, cp: &CostParams, rec: &mut R,
+    er_p: usize, atr_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, (er_p + 2).max(atr_p), cp, rec, |i, st, _| {
         let k = kama_arr[i]; let kp = kama_arr[i - 1]; let a = atr_arr[i];
@@ -364,7 +364,7 @@ pub fn bt_kama_precomp<R: Recorder>(
 /// Donchian Channel strategy.
 pub fn bt_donchian_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    entry_p: usize, atr_p: usize, atr_m: f64, cp: &CostParams, rec: &mut R,
+    entry_p: usize, atr_p: usize, atr_m: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < entry_p + atr_p { return (0.0, 0.0, 0); }
@@ -405,7 +405,7 @@ pub fn bt_donchian_ls<R: Recorder>(
 /// ZScore strategy.
 pub fn bt_zscore_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    lookback: usize, ez: f64, xz: f64, sz: f64, cp: &CostParams, rec: &mut R,
+    lookback: usize, ez: f64, xz: f64, sz: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < lookback + 2 { return (0.0, 0.0, 0); }
@@ -418,7 +418,7 @@ pub fn bt_zscore_ls<R: Recorder>(
 pub fn bt_zscore_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     rm_arr: &[f64], rs_arr: &[f64], lookback: usize,
-    ez: f64, xz: f64, sz: f64, cp: &CostParams, rec: &mut R,
+    ez: f64, xz: f64, sz: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, lookback, cp, rec, |i, st, _| {
         let m = rm_arr[i]; let sd = rs_arr[i];
@@ -435,7 +435,7 @@ pub fn bt_zscore_precomp<R: Recorder>(
 /// MomBreak strategy.
 pub fn bt_mombreak_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    hp: usize, prox: f64, atr_p: usize, atr_t: f64, cp: &CostParams, rec: &mut R,
+    hp: usize, prox: f64, atr_p: usize, atr_t: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < hp.max(atr_p) + 2 { return (0.0, 0.0, 0); }
@@ -456,7 +456,7 @@ pub fn bt_mombreak_ls<R: Recorder>(
 pub fn bt_mombreak_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     atr_arr: &[f64], rh: &[f64], rl: &[f64],
-    hp: usize, prox: f64, atr_t: f64, cp: &CostParams, rec: &mut R,
+    hp: usize, prox: f64, atr_t: f64, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let mut ts_l = 0.0f64;
     let mut ts_s = 1e18f64;
@@ -485,7 +485,7 @@ pub fn bt_mombreak_precomp<R: Recorder>(
 /// RegimeEMA strategy.
 pub fn bt_regime_ema_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    atr_p: usize, vt: f64, fe_p: usize, se_p: usize, te_p: usize, cp: &CostParams, rec: &mut R,
+    atr_p: usize, vt: f64, fe_p: usize, se_p: usize, te_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < atr_p.max(se_p.max(te_p)) + 2 { return (0.0, 0.0, 0); }
@@ -500,7 +500,7 @@ pub fn bt_regime_ema_ls<R: Recorder>(
 pub fn bt_regime_ema_precomp<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     atr_arr: &[f64], ef: &[f64], es: &[f64], et: &[f64],
-    vt: f64, atr_p: usize, se_p: usize, te_p: usize, cp: &CostParams, rec: &mut R,
+    vt: f64, atr_p: usize, se_p: usize, te_p: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     run_bars(c, o, h, l, atr_p.max(se_p.max(te_p)), cp, rec, |i, st, _| {
         let a = atr_arr[i];
@@ -525,7 +525,7 @@ pub fn bt_regime_ema_precomp<R: Recorder>(
 /// DualMom strategy.
 pub fn bt_dualmom_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
-    fast_lb: usize, slow_lb: usize, cp: &CostParams, rec: &mut R,
+    fast_lb: usize, slow_lb: usize, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     let lb = fast_lb.max(slow_lb);
@@ -549,7 +549,7 @@ pub fn bt_dualmom_ls<R: Recorder>(
 pub fn bt_consensus_ls<R: Recorder>(
     c: &[f64], o: &[f64], h: &[f64], l: &[f64],
     ma_s_arr: &[f64], ma_l_arr: &[f64], rsi_arr: &[f64],
-    mom_lb: usize, rsi_os: f64, rsi_ob: f64, vote_thr: i32, cp: &CostParams, rec: &mut R,
+    mom_lb: usize, rsi_os: f64, rsi_ob: f64, vote_thr: i32, cp: &CostParams<'_>, rec: &mut R,
 ) -> (f64, f64, i64) {
     let n = c.len();
     if n < mom_lb + 2 { return (0.0, 0.0, 0); }

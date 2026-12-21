@@ -18,11 +18,11 @@ impl Strategy for KernelStrategy {
         self.generate_targets(c, o, h, l, params, &CostParams::neutral())
     }
 
-    fn generate_targets(&self, c: &[f64], o: &[f64], h: &[f64], l: &[f64], params: &[f64], cp: &CostParams) -> Vec<i8> {
+    fn generate_targets(&self, c: &[f64], o: &[f64], h: &[f64], l: &[f64], params: &[f64], cp: &CostParams<'_>) -> Vec<i8> {
         dispatch::generate_targets(self.0, params, c, o, h, l, cp)
     }
 
-    fn evaluate(&self, c: &[f64], o: &[f64], h: &[f64], l: &[f64], params: &[f64], cp: &CostParams) -> (f64, f64, i64) {
+    fn evaluate(&self, c: &[f64], o: &[f64], h: &[f64], l: &[f64], params: &[f64], cp: &CostParams<'_>) -> (f64, f64, i64) {
         dispatch::eval_kernel(self.0, params, c, o, h, l, cp, &mut NoRecord)
     }
 }

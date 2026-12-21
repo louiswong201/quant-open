@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Optional
 
 _CRYPTO_ASSET_CLASSES = ("crypto_perp", "crypto_spot", "crypto_inverse")
@@ -141,11 +141,16 @@ class BacktestConfig:
     stop_loss_slippage_pct: float = 0.005
 
     # -- Funding / borrow costs ------------------------------------------
-    # Funding is a constant rate on position notional, paid by longs AND
-    # shorts.  funding_leverage_scaling adds the super-linear surcharge of
-    # kernel_common.scale_funding_for_leverage on top.
+    # funding_mode:
+    #   "historical" — signed per-bar rates (long pays a positive rate, short
+    #     receives it).  ``daily_funding_rate`` is unused; pass a funding array.
+    #   "constant_unsigned" — named stress: both sides pay ``daily_funding_rate``.
+    #     funding_leverage_scaling adds the super-linear surcharge of
+    #     kernel_common.scale_funding_for_leverage on top.
+    funding_mode: str = "constant_unsigned"
     daily_funding_rate: float = 0.0
     funding_leverage_scaling: bool = True
+    funding_scale: float = 1.0
     short_borrow_rate_annual: float = 0.0
     borrow_rates_by_symbol: Optional[Dict[str, float]] = None
 
@@ -179,6 +184,13 @@ class BacktestConfig:
     execution_report_path: str = "docs/execution_divergence_report.md"
 
     def __post_init__(self) -> None:
+        if self.funding_mode not in ("historical", "constant_unsigned"):
+            raise ValueError(
+                f"funding_mode must be 'historical' or 'constant_unsigned', "
+                f"got '{self.funding_mode}'"
+            )
+        if self.funding_scale < 0:
+            raise ValueError(f"funding_scale must be >= 0, got {self.funding_scale}")
         if self.market_fill_mode not in ("next_open", "current_close"):
             raise ValueError(
                 f"market_fill_mode must be 'next_open' or 'current_close', "
@@ -322,7 +334,9 @@ class BacktestConfig:
 
         USDT-M perp, VIP0 fees (maker 2 bps / taker 5 bps).  Commission is
         the taker fee unless ``maker_ratio`` says some fills rest as maker
-        orders.  3 bps slippage, 0.03%/day funding.
+        orders.  3 bps slippage.  Funding is historical and signed: pass a
+        per-bar rate array.  The old constant 0.03%/day both-sides charge is
+        ``crypto_constant_funding_stress()``.
         """
         bpy = _BARS_PER_YEAR_CRYPTO.get(interval, 365)
         bpd = _BARS_PER_DAY_CRYPTO.get(interval, 1)
@@ -333,8 +347,9 @@ class BacktestConfig:
             leverage=leverage,
             allow_short=True,
             allow_fractional_shares=True,
-            daily_funding_rate=0.0003,
-            funding_leverage_scaling=True,
+            funding_mode="historical",
+            daily_funding_rate=0.0,
+            funding_leverage_scaling=False,
             stop_loss_pct=stop_loss_pct,
             liquidation_threshold_pct=0.80,
             commission_pct_maker=_BINANCE_MAKER,
@@ -343,6 +358,26 @@ class BacktestConfig:
             interval=interval,
             bars_per_year=float(bpy),
             bars_per_day=float(bpd),
+        )
+
+    @classmethod
+    def crypto_constant_funding_stress(
+        cls,
+        leverage: float = 1.0,
+        stop_loss_pct: Optional[float] = None,
+        interval: str = "1d",
+        maker_ratio: float = 0.0,
+    ) -> BacktestConfig:
+        """Named stress: 0.03%/day unsigned funding, both sides pay."""
+        cfg = cls.crypto(
+            leverage=leverage, stop_loss_pct=stop_loss_pct,
+            interval=interval, maker_ratio=maker_ratio,
+        )
+        return replace(
+            cfg,
+            funding_mode="constant_unsigned",
+            daily_funding_rate=0.0003,
+            funding_leverage_scaling=True,
         )
 
     @classmethod
