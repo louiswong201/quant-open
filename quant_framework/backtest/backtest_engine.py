@@ -637,11 +637,14 @@ class BacktestEngine:
         l = _to_f64(data["low"].values) if "low" in data.columns else c.copy()
 
         costs = config_to_kernel_costs(self.config)
+        funding = None
+        if "funding_rate" in data.columns:
+            funding = _to_f64(data["funding_rate"].values)
         ret_pct, max_dd_pct, n_trades, eq, _fpos, _ = eval_kernel_detailed(
             kernel_name, kernel_params, c, o, h, l,
             costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"],
             dc_short=costs["dc_short"], sl=costs["sl"], pfrac=costs["pfrac"],
-            sl_slip=costs["sl_slip"],
+            sl_slip=costs["sl_slip"], funding=funding,
         )
 
         n = len(c)

@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 # Exchange API endpoints (public, no auth required)
 # ---------------------------------------------------------------------------
 
+_BINANCE_FUNDING_HOSTS = (
+    "https://fapi.binance.com",
+    "https://www.binance.com",
+)
+
 _ENDPOINTS = {
     "binance": {
         "url": "https://fapi.binance.com/fapi/v1/fundingRate",
@@ -60,19 +65,32 @@ def _download_binance(symbol: str, start_ms: int, end_ms: int) -> List[dict]:
     sym = symbol.upper()
     if not sym.endswith("USDT"):
         sym = f"{sym}USDT"
-    url = _ENDPOINTS["binance"]["url"]
     limit = _ENDPOINTS["binance"]["limit"]
     rows = []
     current = start_ms
+    hosts = list(_BINANCE_FUNDING_HOSTS)
     while current <= end_ms:
         params = {"symbol": sym, "startTime": current, "endTime": end_ms, "limit": limit}
-        try:
-            qs = "&".join(f"{k}={v}" for k, v in params.items())
-            req = urllib.request.Request(f"{url}?{qs}")
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode())
-        except Exception as e:
-            logger.warning("Binance funding fetch failed: %s", e)
+        data = None
+        last_err = None
+        qs = "&".join(f"{k}={v}" for k, v in params.items())
+        for host in list(hosts):
+            url = f"{host}/fapi/v1/fundingRate"
+            try:
+                req = urllib.request.Request(f"{url}?{qs}", headers={"User-Agent": "quant-framework/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode())
+                break
+            except Exception as e:
+                last_err = e
+                code = getattr(e, "code", None)
+                if code == 451 and host in hosts:
+                    hosts.remove(host)
+                    logger.warning("Binance funding HTTP 451 from %s, trying next host", host)
+                    continue
+                logger.warning("Binance funding fetch failed on %s: %s", host, e)
+        if data is None:
+            logger.warning("Binance funding fetch failed: %s", last_err)
             break
         if not isinstance(data, list) or not data:
             break
@@ -290,6 +308,48 @@ class FundingRateLoader:
                 "Funding: %d bars beyond coverage range, set to NaN", int(np.sum(beyond_end))
             )
         return result.reshape(np.shape(bar_timestamps))
+
+    @staticmethod
+    def settlements_to_bars(
+        funding_df: pd.DataFrame,
+        bar_timestamps: np.ndarray,
+        interval: Optional[str] = None,
+    ) -> np.ndarray:
+        """Sum funding settlements that fall in each bar's [open, next_open).
+
+        Unlike :meth:`map_to_bars`, this does **not** forward-fill the 8h rate
+        onto every bar.  A 4h series therefore charges only the bars that
+        contain 00:00 / 08:00 / 16:00 UTC settlements.  Daily bars sum the
+        three settlements of that day.
+        """
+        n = int(np.size(bar_timestamps))
+        out = np.zeros(n, dtype=np.float64)
+        if funding_df is None or funding_df.empty or n == 0:
+            return out.reshape(np.shape(bar_timestamps)) if n else out
+        ts_col = "timestamp" if "timestamp" in funding_df.columns else funding_df.columns[0]
+        fr_col = "funding_rate" if "funding_rate" in funding_df.columns else funding_df.columns[1]
+        funding_ts = pd.to_datetime(funding_df[ts_col], utc=True)
+        funding_vals = funding_df[fr_col].to_numpy(dtype=np.float64)
+        bar_dt = pd.DatetimeIndex(pd.to_datetime(np.atleast_1d(bar_timestamps), utc=True))
+        if n == 1:
+            delta = pd.Timedelta(interval) if interval else pd.Timedelta(hours=8)
+            ends = bar_dt + delta
+        else:
+            ends = pd.DatetimeIndex(list(bar_dt[1:]) + [bar_dt[-1] + (bar_dt[-1] - bar_dt[-2])])
+        # Assign each settlement to the bar whose open is the last open <= funding time.
+        bar_ns = bar_dt.asi8
+        fund_ns = pd.DatetimeIndex(funding_ts).asi8
+        idx = np.searchsorted(bar_ns, fund_ns, side="right") - 1
+        funding_ts = pd.DatetimeIndex(funding_ts)
+        for j, bi in enumerate(idx):
+            if bi < 0 or bi >= n:
+                continue
+            t = funding_ts[j]
+            if t < bar_dt[bi] or t >= ends[bi]:
+                continue
+            if np.isfinite(funding_vals[j]):
+                out[bi] += float(funding_vals[j])
+        return out.reshape(np.shape(bar_timestamps))
 
 
 class MultiExchangeFundingLoader:

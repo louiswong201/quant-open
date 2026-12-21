@@ -92,6 +92,27 @@ def _merge_window_with_klines(
     return added
 
 
+_PERP_REST_HOSTS = ("https://fapi.binance.com", "https://www.binance.com")
+
+
+async def _perp_klines(sess, symbol: str, interval: str, limit: int):
+    """USDT-M perpetual klines.  Falls back when fapi answers HTTP 451."""
+    last_err = None
+    for host in _PERP_REST_HOSTS:
+        url = f"{host}/fapi/v1/klines?symbol={symbol}&interval={interval}&limit={limit}"
+        try:
+            async with sess.get(url) as resp:
+                if resp.status == 451:
+                    last_err = RuntimeError(f"HTTP 451 from {host}")
+                    continue
+                resp.raise_for_status()
+                return await resp.json()
+        except Exception as e:
+            last_err = e
+            continue
+    raise RuntimeError(f"perpetual klines failed for {symbol} {interval}: {last_err}")
+
+
 import pandas as pd
 
 try:
@@ -487,7 +508,8 @@ class YFinanceFeed:
 class BinanceFeed:
     """Crypto price feed via Binance public WebSocket kline stream."""
 
-    WS_BASE = "wss://stream.binance.com:9443/ws"
+    WS_BASE = "wss://fstream.binance.com/ws"
+    REST_HOSTS = ("https://fapi.binance.com", "https://www.binance.com")
 
     def __init__(self, symbol: str, interval: str = "1m"):
         self._symbol = symbol.upper()
@@ -504,12 +526,10 @@ class BinanceFeed:
 
     async def start(self, lookback: int = 200) -> None:
         import aiohttp
-        url = (f"https://api.binance.com/api/v3/klines"
-               f"?symbol={self._symbol}&interval={self._interval}&limit={lookback}")
+        data = None
         try:
             async with aiohttp.ClientSession() as sess:
-                async with sess.get(url) as resp:
-                    data = await resp.json()
+                data = await _perp_klines(sess, self._symbol, self._interval, lookback)
             for k in _closed_klines(data):
                 bar = BarEvent(
                     symbol=self._symbol,
@@ -602,14 +622,9 @@ class BinanceFeed:
     async def _backfill_after_reconnect(self) -> AsyncIterator[BarEvent]:
         """REST-fill holes after a WS drop and yield the recovered bars."""
         import aiohttp
-        url = (
-            f"https://api.binance.com/api/v3/klines"
-            f"?symbol={self._symbol}&interval={self._interval}&limit=50"
-        )
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess:
-                async with sess.get(url) as resp:
-                    data = await resp.json()
+                data = await _perp_klines(sess, self._symbol, self._interval, 50)
             added = _merge_window_with_klines(
                 self._window, self._symbol, self._interval, _closed_klines(data),
             )
@@ -696,7 +711,7 @@ class BinanceCombinedFeed:
     historical bars are pre-loaded from disk before API/WebSocket.
     """
 
-    STREAM_BASE = "wss://stream.binance.com:9443/stream"
+    STREAM_BASE = "wss://fstream.binance.com/stream"
 
     def __init__(self, symbol: str, intervals: List[str], data_dir: Optional[Path] = None):
         self._symbol = symbol.upper()
@@ -751,13 +766,8 @@ class BinanceCombinedFeed:
 
         async with aiohttp.ClientSession() as sess:
             for iv in api_intervals:
-                url = (
-                    f"https://api.binance.com/api/v3/klines"
-                    f"?symbol={self._symbol}&interval={iv}&limit={lookback}"
-                )
                 try:
-                    async with sess.get(url) as resp:
-                        data = await resp.json()
+                    data = await _perp_klines(sess, self._symbol, iv, lookback)
                     for k in _closed_klines(data):
                         bar = BarEvent(
                             symbol=self._symbol,
@@ -901,14 +911,9 @@ class BinanceCombinedFeed:
                     window = self._windows.get(iv)
                     if window is None:
                         continue
-                    # Fetch recent closed bars so holes behind a later WS bar can fill.
-                    url = (
-                        f"https://api.binance.com/api/v3/klines"
-                        f"?symbol={self._symbol}&interval={iv}&limit=50"
-                    )
+                    # Fetch recent closed perpetual bars so holes behind a later WS bar can fill.
                     try:
-                        async with sess.get(url) as resp:
-                            data = await resp.json()
+                        data = await _perp_klines(sess, self._symbol, iv, 50)
                         added = _merge_window_with_klines(
                             window, self._symbol, iv, _closed_klines(data),
                         )

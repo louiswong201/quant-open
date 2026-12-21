@@ -66,7 +66,7 @@ The framework expects OHLCV data in CSV format under `data/<interval>/<SYMBOL>_<
 python examples/download_multi_tf_data.py
 ```
 
-This downloads 15m, 1h, 4h and 1d bars for 9 Binance coins (BTC, ETH, BNB, SOL, XRP, ADA, DOGE, AVAX, DOT) and 6 US stocks (SPY, QQQ, NVDA, META, MSFT, AMZN; via yfinance, 15m limited to the last 60 days, 4h resampled from 1h within each session). Only closed bars are written. Where `api.binance.com` answers HTTP 451 (restricted locations), the script switches to `data-api.binance.vision`.
+This downloads 15m, 1h, 4h and 1d bars for 9 Binance coins (BTC, ETH, BNB, SOL, XRP, ADA, DOGE, AVAX, DOT) and 6 US stocks (SPY, QQQ, NVDA, META, MSFT, AMZN; via yfinance, 15m limited to the last 60 days, 4h resampled from 1h within each session). Only closed bars are written. Crypto bars are USDT-M perpetuals; where `fapi.binance.com` answers HTTP 451 the script switches to `www.binance.com`. Each crypto CSV includes `funding_rate`.
 
 The CSV format uses columns: `date`, `open`, `high`, `low`, `close`, `volume`. `date` is the bar's open time.
 

@@ -31,9 +31,10 @@ All three share `BacktestConfig` (`quant_framework/backtest/config.py`) and tran
 
 ## Funding and borrow
 
-- Kernel: every bar with an open position, long or short, pays `deployed × dc`. In practice shorts often receive funding. `dc` is `daily_funding_rate / bars_per_day`, and with `funding_leverage_scaling=True` (the crypto preset) it is multiplied by `lev × (1 + 0.02 × lev)`, a heuristic surcharge, not an exchange rule. The crypto preset uses `daily_funding_rate = 0.0003` (about 11% a year). The Python engines charge the same daily rate on notional, at each 8-hour settlement bar.
+- Kernel default (`BacktestConfig.crypto()`): each bar charges the historical USDT-M funding settlements that fall in that bar. The rate is on notional and **signed by position**: a long pays a positive rate, a short receives it; a negative rate reverses the cash flow. Settlements are summed onto the bar, not forward-filled onto every bar.
+- Named stress `BacktestConfig.crypto_constant_funding_stress()`: the old constant `0.03%/day`, both sides pay, with the optional `1 + 0.02 × lev` surcharge.
 - Shorts additionally pay `short_borrow_rate_annual / bars_per_year` per bar.
-- Funding is a constant. Backtests run on **spot** klines, not perpetual prices or historical funding rates.
+- Research downloads USDT-M perpetual klines (`fapi` / `fstream`), not spot.
 
 ## Position size and compounding
 
@@ -61,7 +62,7 @@ All three share `BacktestConfig` (`quant_framework/backtest/config.py`) and tran
 
 ## Data
 
-- `examples/download_multi_tf_data.py` writes `data/<interval>/<SYMBOL>_<interval>.csv` and drops the bar that is still forming at download time.
+- `examples/download_multi_tf_data.py` writes `data/<interval>/<SYMBOL>_<interval>.csv` (USDT-M perpetual klines plus a `funding_rate` column) and drops the bar that is still forming at download time.
 - The 9-coin universe (`BTC ETH BNB SOL XRP ADA DOGE AVAX DOT`) and the stock list are today's large caps chosen in hindsight: results carry **survivorship bias**. `CrossSectionalMomentum` accepts a point-in-time `universe` (`UniverseManager`, `CryptoUniverse` or a callable). The kernel scans and `comprehensive_backtest.py` do not use one.
 - Stock daily bars from yfinance are dividend-adjusted, intraday bars are not, so daily and intraday price levels differ.
 - Annualisation uses `bars_per_year` from the interval preset (crypto 365 days, stocks 252 trading days).

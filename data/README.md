@@ -34,6 +34,7 @@ Required columns:
 | `low` | float | Low price |
 | `close` | float | Closing price |
 | `volume` | float | Trading volume |
+| `funding_rate` | float | Crypto only: funding settlements that fall in this bar |
 
 ## Downloading Data
 

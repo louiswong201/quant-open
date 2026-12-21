@@ -202,7 +202,10 @@ def truncate_data_to_frac(
                 f"{sym}: selection span has only {end} bars "
                 f"(n={n}, end_frac={end_frac}); need >= 50"
             )
-        out[sym] = {k: np.ascontiguousarray(v[:end]) for k, v in D.items()}
+        sliced = {}
+        for k, v in D.items():
+            sliced[k] = np.ascontiguousarray(v[:end])
+        out[sym] = sliced
     return out
 
 # =====================================================================
@@ -554,9 +557,20 @@ class RobustScanResult:
 _WARM_BASE_FLOOR = 0.1
 
 
-def _kernel_kwargs(costs: Dict[str, Any]) -> Dict[str, float]:
+def _kernel_kwargs(costs: Dict[str, Any], funding=None) -> Dict[str, Any]:
     keys = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
-    return {k: costs.get(k, 0.0) for k in keys}
+    kw: Dict[str, Any] = {k: costs.get(k, 0.0) for k in keys}
+    if funding is not None:
+        kw["funding"] = funding
+    return kw
+
+
+def _slice_kw(kernel_kw: Dict[str, Any], sl) -> Dict[str, Any]:
+    if "funding" not in kernel_kw:
+        return kernel_kw
+    out = dict(kernel_kw)
+    out["funding"] = kernel_kw["funding"][sl]
+    return out
 
 
 def _fresh_account_equity(eq, pos, c, o, start, kernel_kw):
@@ -618,14 +632,15 @@ def _window_segment(sn, params, c, o, h, l, start, end, kernel_kw):
     if end - start < 2:
         return 0.0, 0.0, 0, np.ones(2)
     _, _, _, eq, _, pos = eval_kernel_detailed(
-        sn, params, c[:end], o[:end], h[:end], l[:end], **kernel_kw)
+        sn, params, c[:end], o[:end], h[:end], l[:end], **_slice_kw(kernel_kw, slice(0, end)))
     if start > 0 and eq[start - 1] >= _WARM_BASE_FLOOR:
         seg = _fresh_account_equity(eq, pos, c, o, start, kernel_kw)
         pos = pos[start - 1:]
     else:
         if start > 0:
             _, _, _, eq, _, pos = eval_kernel_detailed(
-                sn, params, c[start:end], o[start:end], h[start:end], l[start:end], **kernel_kw)
+                sn, params, c[start:end], o[start:end], h[start:end], l[start:end],
+                **_slice_kw(kernel_kw, slice(start, end)))
         seg = np.asarray(eq, dtype=np.float64)
     closes = int(np.count_nonzero((pos[:-1] != 0) & (pos[1:] != pos[:-1])))
     n_trades = closes + int(pos[-1] != 0)
@@ -650,7 +665,14 @@ def _robustness_one_path(kind, seed, sn, bp, c, o, h, l, blocks, kernel_kw,
         else:
             pert = block_bootstrap_ohlc(c[s:e], o[s:e], h[s:e], l[s:e], bootstrap_block, rng)
         cw, ow, hw, lw = (np.concatenate((x[:s], p)) for x, p in zip((c, o, h, l), pert))
-        r, _, _, _ = _window_segment(sn, bp, cw, ow, hw, lw, s, len(cw), kernel_kw)
+        kw = kernel_kw
+        if "funding" in kernel_kw:
+            # Funding is a cash flow, not a price: keep the original rates on
+            # the unperturbed prefix and the block's own settlements.
+            fr = kernel_kw["funding"]
+            kw = dict(kernel_kw)
+            kw["funding"] = np.concatenate((fr[:s], fr[s:e]))
+        r, _, _, _ = _window_segment(sn, bp, cw, ow, hw, lw, s, len(cw), kw)
         growth *= 1.0 + r / 100.0
     return (growth - 1.0) * 100.0
 
@@ -694,7 +716,7 @@ def _process_one_symbol(
     Returns ``(sym_results, total_combos)``."""
     c, o, h, l = D["c"], D["o"], D["h"], D["l"]
     n = len(c)
-    kernel_kw = _kernel_kwargs(costs)
+    kernel_kw = _kernel_kwargs(costs, D.get("funding"))
 
     grids = param_grids if param_grids is not None else DEFAULT_PARAM_GRIDS
 
@@ -744,6 +766,7 @@ def _process_one_symbol(
 
         train_results = scan_all_kernels(
             c_tr, o_tr, h_tr, l_tr, config,
+            funding=None if D.get("funding") is None else D["funding"][:tr_end],
             mas=full_mas[:, :tr_end] if full_mas is not None else None,
             emas=full_emas[:, :tr_end] if full_emas is not None else None,
             rsis=full_rsis[:, :tr_end] if full_rsis is not None else None,
@@ -1218,7 +1241,6 @@ def run_cpcv_scan(
 
     strat_names = strategies or KERNEL_NAMES
     costs = config_to_kernel_costs(config)
-    kernel_kw = _kernel_kwargs(costs)
     bpy = costs.get("bars_per_year", 252.0)
 
     _tc = optimal_thread_config()
@@ -1244,6 +1266,7 @@ def run_cpcv_scan(
         if n < 100:
             continue
         validate_ohlc(c, o, h, l)
+        kernel_kw = _kernel_kwargs(costs, D.get("funding"))
 
         splits = cpcv_splits(n, n_groups, n_test_groups, embargo)
         result.n_splits = len(splits)
@@ -1267,8 +1290,11 @@ def run_cpcv_scan(
             if len(c_tr) < 60:
                 continue
 
+            funding_tr = None
+            if D.get("funding") is not None:
+                funding_tr = np.concatenate([D["funding"][s:e] for s, e in _merge_ranges(train_ranges)])
             train_results = scan_all_kernels(
-                c_tr, o_tr, h_tr, l_tr, config, **scan_kwargs,
+                c_tr, o_tr, h_tr, l_tr, config, funding=funding_tr, **scan_kwargs,
             )
 
             blocks = _merge_ranges(test_ranges)

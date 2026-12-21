@@ -122,8 +122,16 @@ def _config_for_interval(config: BacktestConfig, interval: str) -> BacktestConfi
     )
 
 
+def _fine_funding(data) -> Optional[np.ndarray]:
+    if isinstance(data, pd.DataFrame) and "funding_rate" in data.columns:
+        return np.ascontiguousarray(data["funding_rate"].values, dtype=np.float64)
+    if isinstance(data, dict) and data.get("funding") is not None:
+        return np.ascontiguousarray(data["funding"], dtype=np.float64)
+    return None
+
+
 def _tf_targets(strat_name: str, params: tuple, ohlc: Tuple[np.ndarray, ...],
-                config: BacktestConfig) -> np.ndarray:
+                config: BacktestConfig, funding=None) -> np.ndarray:
     """Kernel targets of one timeframe: decided at each of its bar closes."""
     c, o, h, l = ohlc
     k = config_to_kernel_costs(config)
@@ -131,6 +139,7 @@ def _tf_targets(strat_name: str, params: tuple, ohlc: Tuple[np.ndarray, ...],
         strat_name, params, c, o, h, l,
         k["sb"], k["ss"], k["cm"], k["lev"], k["dc"],
         dc_short=k.get("dc_short", 0.0), sl=k["sl"], pfrac=k["pfrac"], sl_slip=k["sl_slip"],
+        funding=funding,
     ), dtype=np.int64)
 
 
@@ -262,6 +271,7 @@ def backtest_multi_tf(
         tf_ts[iv] = _extract_timestamps(data)
         tf_pos_raw[iv] = _tf_targets(
             strat_name, params, tf_ohlc[iv], _config_for_interval(config, iv),
+            funding=_fine_funding(data),
         )
 
     fine_ts = tf_ts[finest]
@@ -290,6 +300,7 @@ def backtest_multi_tf(
         costs["sb"], costs["ss"], costs["cm"], costs["lev"],
         costs["dc"], costs.get("dc_short", 0.0),
         costs["sl"], costs["pfrac"], costs["sl_slip"],
+        funding=_fine_funding(tf_data[finest]),
     )
 
     bpy = getattr(config, "bars_per_year", None) or costs.get("bars_per_year", 252.0)

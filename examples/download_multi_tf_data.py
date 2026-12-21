@@ -2,10 +2,11 @@
 """
 Download multi-timeframe OHLCV data (15m, 1h, 4h, 1d) for backtesting.
 
-- Crypto: Binance spot REST klines for the 9 coins used by
+- Crypto: Binance USDT-M perpetual REST klines for the 9 coins used by
   scripts/comprehensive_backtest.py (variable history per interval).
-  Falls back to data-api.binance.vision when api.binance.com is
-  geo-blocked (HTTP 451).
+  Falls back from fapi.binance.com to www.binance.com when the former
+  answers HTTP 451.  Historical funding is written as ``funding_rate``
+  on each bar (settlements that fall inside the bar, not a forward-fill).
 - Stocks: yfinance 15m (last 60 days), 1h (730 days) and 1d; 4h is
   resampled from 1h within each trading session.
 
@@ -26,6 +27,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -38,8 +40,10 @@ CRYPTO_SYMBOLS = [
 ]
 STOCK_SYMBOLS = ["SPY", "QQQ", "NVDA", "META", "MSFT", "AMZN"]
 BINANCE_LIMIT = 1000
+# USDT-M perpetual klines.  Spot v3 is a named stress path, not the default.
 # Tried in order; a host that answers HTTP 451 (restricted location) is dropped.
-BINANCE_HOSTS = ["https://api.binance.com", "https://data-api.binance.vision"]
+BINANCE_HOSTS = ["https://fapi.binance.com", "https://www.binance.com"]
+BINANCE_KLINE_PATH = "/fapi/v1/klines"
 
 INTERVALS = {
     "15m": {"crypto_months": 6, "stock_method": "yfinance", "stock_period": "60d"},
@@ -59,7 +63,7 @@ BAR_LENGTH = {
 def _get_klines(params: dict) -> list:
     while True:
         host = BINANCE_HOSTS[0]
-        resp = requests.get(f"{host}/api/v3/klines", params=params, timeout=30)
+        resp = requests.get(f"{host}{BINANCE_KLINE_PATH}", params=params, timeout=30)
         if resp.status_code == 451 and len(BINANCE_HOSTS) > 1:
             print(f"(HTTP 451 from {host}, using {BINANCE_HOSTS[1]})", end=" ", flush=True)
             BINANCE_HOSTS.pop(0)
@@ -104,6 +108,27 @@ def download_binance(symbol: str, interval: str, months: int) -> pd.DataFrame:
     df.sort_values("date", inplace=True)
     df.reset_index(drop=True, inplace=True)
     return df
+
+
+def _attach_funding(df: pd.DataFrame, symbol: str, interval: str) -> pd.DataFrame:
+    """Add per-bar funding_rate from Binance USDT-M settlement history."""
+    if df.empty:
+        return df
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from quant_framework.data.funding_rates import FundingRateLoader
+
+    start = pd.Timestamp(df["date"].iloc[0]) - pd.Timedelta(days=2)
+    end = pd.Timestamp(df["date"].iloc[-1]) + pd.Timedelta(days=1)
+    loader = FundingRateLoader(cache_dir=str(DATA_DIR / "funding"))
+    funding_df = loader.load_or_download(symbol, start, end)
+    if funding_df is None or funding_df.empty:
+        raise RuntimeError(f"no funding history for {symbol}")
+    rates = FundingRateLoader.settlements_to_bars(
+        funding_df, df["date"].to_numpy(), interval=interval,
+    )
+    out = df.copy()
+    out["funding_rate"] = np.asarray(rates, dtype=float)
+    return out
 
 
 def drop_unclosed(df: pd.DataFrame, bar_length: pd.Timedelta, now: pd.Timestamp | None = None) -> pd.DataFrame:
@@ -199,6 +224,7 @@ def main():
             print(f"  [{short}] Binance {interval} ({cfg['crypto_months']}mo) ...", end=" ", flush=True)
             try:
                 df = download_binance(sym, interval, cfg["crypto_months"])
+                df = _attach_funding(df, sym, interval)
                 df.to_csv(out, index=False)
                 print(f"{len(df):,} bars")
             except Exception as e:
