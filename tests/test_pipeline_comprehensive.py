@@ -28,7 +28,7 @@ def _load_pipeline():
 cb = _load_pipeline()
 
 
-def _info(sharpe, trades=30, dsr_p=0.5, mc_pos=0.8, mc_mean=1.0, params=(5, 20)):
+def _info(sharpe, trades=30, dsr_p=0.96, mc_pos=0.8, mc_mean=1.0, params=(5, 20)):
     return {
         "params": params, "oos_ret": 10.0, "sharpe": sharpe, "dsr_p": dsr_p, "wf_score": sharpe,
         "ann_ret": 10.0, "oos_dd": 5.0, "oos_trades": trades, "mc_mean": mc_mean,
@@ -123,7 +123,7 @@ def test_main_relaxed_run_is_labelled_everywhere(monkeypatch, tmp_path, caplog):
 
 def _selected(symbol="TEST", strategy="MA", params=(5, 20)):
     return cb.SelectedStrategy(
-        symbol=symbol, strategy=strategy, params=params, oos_ret=0.0, sharpe=1.0, dsr_p=0.5,
+        symbol=symbol, strategy=strategy, params=params, oos_ret=0.0, sharpe=1.0, dsr_p=0.96,
         wf_score=1.0, ann_ret=0.0, oos_dd=0.0, oos_trades=10, mc_mean=0.0,
         mc_pct_positive=1.0, bootstrap_mean=0.0,
     )
@@ -151,9 +151,8 @@ def test_phase3_reports_only_evaluation_test_windows():
     assert res.equity.index[0] >= dates[int(n * split.eval_start_frac)]
 
 
-def test_phase3_fits_each_eval_window_on_its_training_slice_only(monkeypatch):
+def test_phase3_does_not_rescan_evaluation_windows(monkeypatch):
     df = _ohlcv_df()
-    n = len(df)
     calls = []
     real_scan = cb.scan_all_kernels
 
@@ -164,13 +163,14 @@ def test_phase3_fits_each_eval_window_on_its_training_slice_only(monkeypatch):
     monkeypatch.setattr(cb, "scan_all_kernels", spy)
     cfg = BacktestConfig.crypto(stop_loss_pct=0.4, interval="4h")
     split = _window_split()
-    cb.phase3_detailed(
-        [_selected()], {"TEST": _arrays(df)}, {"TEST": pd.DatetimeIndex(df["date"])},
+    frozen = (5, 20)
+    (res,) = cb.phase3_detailed(
+        [_selected(params=frozen)], {"TEST": _arrays(df)}, {"TEST": pd.DatetimeIndex(df["date"])},
         cfg, window_split=split,
     )
-    assert calls == [int(n * tr) for tr, _va, _te in split.evaluation_windows]
-    # Training slices for evaluation start at/after the cut.
-    assert all(c >= int(n * split.eval_start_frac) for c in calls)
+    assert calls == []
+    assert tuple(res.params) == frozen
+    assert all(tuple(f.params) == frozen and not f.gated for f in res.windows)
 
 
 def test_phase3_selection_and_eval_equity_do_not_overlap():
@@ -282,6 +282,9 @@ def test_main_uses_selection_windows_only_for_phase1(monkeypatch, tmp_path):
     payload = __import__("json").loads(next((tmp_path / "reports").glob("*.json")).read_text())
     assert payload["window_split"]["eval_start_frac"] == split.eval_start_frac
     assert payload["scan_stats"]["role"] == "selection"
+    report = next((tmp_path / "reports").glob("*.md")).read_text()
+    assert "PBO was not computed" in report
+    assert payload["pbo_computed"] is False
 
 
 def test_phase4_aligns_sleeves_by_timestamp():

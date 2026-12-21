@@ -8,8 +8,8 @@ Comprehensive Backtest Pipeline — World-Class Quantitative Research
 Phase 0: Data Quality Audit
 Phase 1: Robust Walk-Forward Scan on the *selection* windows only
 Phase 2: Strategy Selection & Statistical Significance Filtering (fails closed)
-Phase 3: Final-eval equity on *untouched* evaluation windows only
-Phase 4: Walk-Forward Multi-Asset Portfolio (EW / IV / ERC) on eval sleeves
+Phase 3: Score the frozen Phase-2 (strategy, params) on evaluation tests only
+Phase 4: Portfolio of those frozen sleeves (weights from earlier eval bars)
 Phase 5: Cost Sensitivity & Regime Analysis (evaluation span)
 Phase 6: Report Generation (includes per-symbol selection-span PBO)
 
@@ -20,6 +20,8 @@ Selection vs evaluation are hard-separated by
 * Phase 3–5 may only score windows whose training starts at or after the cut.
 * Their test intervals do not overlap; the band between them is a nested
   purge / validation buffer.
+* Phase 3 trades the exact params Phase 2 passed; it does not re-search.
+* Phase 4 does not re-pick a sleeve from holdout Sharpe.
 
 If nothing passes the Phase 2 filters the pipeline stops; pass
 ``--allow-relaxed`` to continue with weaker candidates, labelled RELAXED in
@@ -76,6 +78,8 @@ from quant_framework.backtest.robust_scan import (
     run_robust_scan,
     split_selection_eval_windows,
     RobustScanResult,
+    _kernel_kwargs,
+    _window_segment,
 )
 from quant_framework.research.validation import (
     PBOResult,
@@ -287,13 +291,16 @@ class Selection:
 
 RELAXED_FILTERS = "Sharpe>0, Trades>=5 (no DSR/MC gate)"
 RELAXED_LABEL = "RELAXED MODE — strategies did NOT pass the statistical filters"
+# Fail-closed DSR gate: ``dsr_p`` is a probability (higher is better).  0.95
+# is the usual Bailey & López de Prado significance bar; 0.10 barely filters.
+DEFAULT_MIN_DSR_P = 0.95
 
 
 def phase2_select(
     scan_result: RobustScanResult,
     min_sharpe: float = 0.3,
     min_trades: int = 10,
-    min_dsr_p: float = 0.10,
+    min_dsr_p: float = DEFAULT_MIN_DSR_P,
     min_mc_positive: float = 0.40,
     allow_relaxed: bool = False,
 ) -> Selection:
@@ -405,7 +412,7 @@ class WindowFit:
 class DetailedResult:
     symbol: str
     strategy: str
-    params: tuple  # last walk-forward window's params (what would trade next)
+    params: tuple  # frozen Phase-2 params scored on the evaluation holdout
     metrics: Dict[str, float]
     equity: pd.Series = field(repr=False)  # stitched OOS equity, indexed by bar timestamp
     n_trades: int = 0
@@ -480,7 +487,8 @@ def wf_oos_equity(
 ) -> Tuple[pd.Series, int]:
     """Stitched equity of the test windows only, each traded with its own fit.
 
-    Test windows start flat with cold indicators, as in robust_scan.
+    Used by selection-span PBO, which still re-fits on selection training
+    slices.  Phase 3 final-eval scoring uses :func:`frozen_eval_equity`.
     """
     pos, kw = _kernel_cost_args(config_to_kernel_costs(config))
     c, o, h, l = D["c"], D["o"], D["h"], D["l"]
@@ -508,6 +516,62 @@ def wf_oos_equity(
     return pd.Series(np.concatenate(parts), index=index[0].append(index[1:])), n_trades
 
 
+def _equity_on_test_bars(seg: np.ndarray, n_test: int) -> np.ndarray:
+    """Align a ``_window_segment`` curve to the ``n_test`` scored bars."""
+    seg = np.asarray(seg, dtype=np.float64)
+    if n_test <= 0:
+        return np.ones(0)
+    if len(seg) == n_test + 1:
+        # Warm curve starts on the bar before the window.
+        path = seg[1:] / max(seg[0], 1e-10)
+    elif len(seg) == n_test:
+        path = seg / max(seg[0], 1e-10)
+    else:
+        path = np.resize(seg, n_test)
+        path = path / max(path[0], 1e-10)
+    return path
+
+
+def frozen_eval_equity(
+    strategy: str,
+    params: tuple,
+    D: Dict[str, np.ndarray],
+    dates: pd.DatetimeIndex,
+    config: BacktestConfig,
+    splits: List[Tuple[int, int, int, int]],
+) -> Tuple[pd.Series, int]:
+    """Score one frozen ``(strategy, params)`` on evaluation test windows.
+
+    Indicators warm up on bars strictly before each test start.  Params are
+    never re-searched and windows are never re-gated on evaluation data.
+    """
+    kernel_kw = _kernel_kwargs(config_to_kernel_costs(config))
+    c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+    parts: List[np.ndarray] = []
+    index: List[pd.DatetimeIndex] = []
+    level = 1.0
+    n_trades = 0
+    if params is None:
+        return pd.Series(dtype=np.float64), 0
+    for _tr, _vs, te_start, te_end in splits:
+        n_test = te_end - te_start
+        if n_test <= 0:
+            continue
+        _r, _d, nt, seg = _window_segment(
+            strategy, params, c, o, h, l, te_start, te_end, kernel_kw)
+        n_trades += int(nt)
+        window_eq = _equity_on_test_bars(seg, n_test)
+        if len(window_eq) != n_test:
+            window_eq = np.ones(n_test)
+        normed = window_eq / max(window_eq[0], 1e-10) * level
+        level = float(normed[-1])
+        parts.append(normed)
+        index.append(dates[te_start:te_end])
+    if not parts:
+        return pd.Series(dtype=np.float64), 0
+    return pd.Series(np.concatenate(parts), index=index[0].append(index[1:])), n_trades
+
+
 def phase3_detailed(
     selected: List[SelectedStrategy],
     data: Dict[str, Dict[str, np.ndarray]],
@@ -516,18 +580,19 @@ def phase3_detailed(
     window_split: SelectionEvalSplit,
     top_n: int = 30,
 ) -> List[DetailedResult]:
-    """Final-eval equity of the top strategies: evaluation windows only.
+    """Final-eval equity of the frozen Phase-2 configs.
 
-    Parameters are re-fitted on each evaluation window's training slice
-    (which starts at or after ``eval_start_frac``).  Selection-span bars are
-    never included in the stitched score.
+    Each selected ``(strategy, params)`` is traded as-is on the evaluation
+    test windows.  Warm-up may use bars before the test start; the grid is
+    not searched again and evaluation bars never choose a new parameter set.
     """
     eval_windows = list(window_split.evaluation_windows)
     logger.info("=" * 60)
-    logger.info(f"PHASE 3: FINAL-EVAL EQUITY (top {top_n}, evaluation windows only)")
+    logger.info(f"PHASE 3: FINAL-EVAL EQUITY (top {top_n}, frozen Phase-2 params)")
     logger.info(f"  Evaluation windows ({len(eval_windows)}): {eval_windows}")
     logger.info(f"  Selection span ends at frac {window_split.selection_end_frac:.2f}; "
                 f"first scored test starts at frac {window_split.evaluation_test_start_frac:.2f}")
+    logger.info("  Params are frozen from Phase 2; evaluation windows are not re-scanned.")
     logger.info("=" * 60)
 
     bpy = config.bars_per_year
@@ -536,15 +601,12 @@ def phase3_detailed(
     for s in selected[:top_n]:
         D = data[s.symbol]
         splits = wf_splits(len(D["c"]), windows=eval_windows, embargo=window_split.embargo)
-        fits = wf_fit(s.strategy, D, config, splits)
-        eq, nt = wf_oos_equity(s.strategy, fits, D, dates[s.symbol], config, splits)
+        frozen = tuple(s.params) if s.params is not None else None
+        fits = [WindowFit(frozen, frozen is None) for _ in splits]
+        eq, nt = frozen_eval_equity(
+            s.strategy, frozen, D, dates[s.symbol], config, splits)
         if len(eq) < 2:
             continue
-        if fits[-1].params is not None and tuple(fits[-1].params) != tuple(s.params):
-            # Selection scan's last-window params come from the selection span;
-            # evaluation re-fits are expected to differ.
-            logger.info(f"  {s.symbol} {s.strategy}: eval last-window params {fits[-1].params} "
-                        f"(selection-span params were {s.params})")
 
         m = equity_metrics(eq.values, bpy)
         m["n_trades"] = nt
@@ -553,7 +615,7 @@ def phase3_detailed(
         m["bh_sharpe"] = bh["sharpe"]
 
         results.append(DetailedResult(
-            symbol=s.symbol, strategy=s.strategy, params=fits[-1].params or s.params,
+            symbol=s.symbol, strategy=s.strategy, params=frozen,
             metrics=m, equity=eq, n_trades=nt, windows=fits,
         ))
 
@@ -574,10 +636,10 @@ def selection_span_pbo(
 ) -> Dict[str, Any]:
     """CSCV PBO per symbol on the *selection* span only (not the eval holdout).
 
-    Builds a T×N matrix of bar returns from stitched selection-window equity
-    for each kernel (best train-fit params per window), then runs
-    :func:`probability_of_backtest_overfitting`.  Failures are recorded, not
-    silently zeroed.
+    Columns are the 18 strategy *names* (best train-fit params per window),
+    not the full parameter grid.  This number is diagnostic: it is not a
+    Phase-2 gate and it understates grid-search overfitting.  Failures are
+    recorded, not silently zeroed.
     """
     strat_names = strategies or list(KERNEL_NAMES)
     sel_windows = list(window_split.selection_windows)
@@ -632,7 +694,8 @@ def selection_span_pbo(
             "strategies": labels,
         }
         logger.info(f"  {sym}: PBO={pbo.pbo:.3f} P(OOS loss)={pbo.prob_oos_loss:.3f} "
-                    f"trials={pbo.n_trials} partitions={pbo.n_partitions}")
+                    f"strategy-name trials={pbo.n_trials} partitions={pbo.n_partitions} "
+                    f"(not a Phase-2 gate; grid search is larger)")
     return out
 
 
@@ -675,53 +738,51 @@ def allocation_weights(method: str, hist: np.ndarray) -> np.ndarray:
     return w
 
 
-def _bar_sharpe(r: np.ndarray) -> float:
-    sd = np.std(r, ddof=1) if len(r) > 1 else 0.0
-    return float(np.mean(r) / sd) if sd > 1e-12 else 0.0
-
-
 def phase4_portfolio(
     detailed: List[DetailedResult],
     bars_per_year: float,
     n_blocks: int = len(DEFAULT_WF_WINDOWS),
     min_block_bars: int = 20,
 ) -> List[PortfolioResult]:
-    """Walk-forward multi-asset portfolio built from the Phase 3 OOS sleeves.
+    """Portfolio of frozen Phase-2 sleeves on the evaluation holdout.
 
-    Sleeves are aligned on the timestamps they all share, and that common
-    OOS timeline is cut into ``n_blocks`` blocks.  At the start of every
-    block after the first, each symbol's strategy (best trailing OOS Sharpe)
-    and the weights are estimated from earlier blocks only; the block is
-    then held without rebalancing.  The first block is estimation-only.
+    One sleeve per symbol: the first Phase-3 result for that symbol, which
+    is the highest Phase-2 ``wf_score`` among passers.  Holdout Sharpe is
+    never used to pick a different strategy.  The common evaluation timeline
+    is cut into ``n_blocks`` blocks; the first block estimates weights only,
+    later blocks are scored with those weights and the frozen sleeve map.
     """
     logger.info("=" * 60)
-    logger.info("PHASE 4: WALK-FORWARD MULTI-ASSET PORTFOLIO")
+    logger.info("PHASE 4: FROZEN-SLEEVE MULTI-ASSET PORTFOLIO")
     logger.info("=" * 60)
 
-    sleeves: Dict[Tuple[str, str], pd.Series] = {}
+    sleeves: Dict[str, pd.Series] = {}
+    strategy_map: Dict[str, str] = {}
     for d in detailed:
-        sleeves.setdefault((d.symbol, d.strategy), d.equity)
-    symbols = sorted({sym for sym, _ in sleeves})
+        if d.symbol in sleeves:
+            continue
+        sleeves[d.symbol] = d.equity
+        strategy_map[d.symbol] = d.strategy
+    symbols = sorted(sleeves)
     if len(symbols) < 2:
         logger.warning("  Not enough assets for portfolio construction")
         return []
 
-    keys = sorted(sleeves)
-    eq = pd.DataFrame({i: sleeves[k] for i, k in enumerate(keys)}).dropna().sort_index()
+    eq = pd.DataFrame({sym: sleeves[sym] for sym in symbols}).dropna().sort_index()
     if len(eq) < n_blocks * min_block_bars:
         logger.warning(f"  Only {len(eq)} common OOS timestamps across {len(symbols)} assets; "
                        f"need {n_blocks * min_block_bars} for a walk-forward portfolio")
         return []
     rets = eq.pct_change().fillna(0.0).to_numpy()
     bounds = np.linspace(0, len(eq), n_blocks + 1).astype(int)
-    by_symbol = {sym: [i for i, k in enumerate(keys) if k[0] == sym] for sym in symbols}
-    logger.info(f"  {len(symbols)} assets, {len(keys)} candidate sleeves, {len(eq)} common EVAL bars "
+    logger.info(f"  {len(symbols)} assets, {len(symbols)} frozen sleeves, {len(eq)} common EVAL bars "
                 f"({eq.index[0]:%Y-%m-%d}→{eq.index[-1]:%Y-%m-%d}); "
                 f"evaluated from {eq.index[bounds[1]]:%Y-%m-%d}")
-    logger.info("  Candidates were gated on selection-span statistics only; "
-                "these sleeves are the untouched evaluation holdout.")
+    logger.info("  Sleeve map is frozen from Phase 2; holdout bars only estimate weights.")
 
     portfolios = []
+    cols = list(range(len(symbols)))
+    frozen_strategies = {sym: strategy_map[sym] for sym in symbols}
     for method in PORTFOLIO_METHODS:
         level = 1.0
         parts = [np.array([1.0])]
@@ -729,7 +790,6 @@ def phase4_portfolio(
         for b in range(1, n_blocks):
             start, end = bounds[b], bounds[b + 1]
             hist = rets[1:start]
-            cols = [max(by_symbol[sym], key=lambda i: _bar_sharpe(hist[:, i])) for sym in symbols]
             w = allocation_weights(method, hist[:, cols])
             growth = np.cumprod(1.0 + rets[start:end][:, cols], axis=0)
             block = level * (growth @ w)
@@ -738,7 +798,7 @@ def phase4_portfolio(
             rebalances.append({
                 "date": eq.index[start],
                 "weights": {sym: float(w[j]) for j, sym in enumerate(symbols)},
-                "strategies": {sym: keys[cols[j]][1] for j, sym in enumerate(symbols)},
+                "strategies": dict(frozen_strategies),
             })
         equity = pd.Series(np.concatenate(parts), index=eq.index[bounds[1] - 1:bounds[-1]])
         m = equity_metrics(equity.values, bars_per_year)
@@ -811,7 +871,7 @@ def phase5_cost_sensitivity(
 ) -> Dict[str, Any]:
     """Evaluation-span robustness to cost assumptions and across eval halves.
 
-    Each strategy keeps its Phase 3 per-window fits; only the costs of the
+    Each strategy keeps its frozen Phase-2 params; only the costs of the
     evaluation-window scoring change.
     """
     eval_windows = list(window_split.evaluation_windows)
@@ -835,8 +895,8 @@ def phase5_cost_sensitivity(
         splits = wf_splits(len(D["c"]), windows=eval_windows, embargo=window_split.embargo)
 
         for scenario_name, cfg in scenarios.items():
-            eq = d.equity if cfg is base_config else wf_oos_equity(
-                d.strategy, d.windows, D, dates[d.symbol], cfg, splits)[0]
+            eq = d.equity if cfg is base_config else frozen_eval_equity(
+                d.strategy, d.params, D, dates[d.symbol], cfg, splits)[0]
             m = equity_metrics(eq.values, bpy)
             results[key][scenario_name] = {
                 "sharpe": m["sharpe"], "ann_ret": m["ann_ret"],
@@ -879,6 +939,7 @@ def phase6_report(
     elapsed: float,
     window_split: SelectionEvalSplit,
     selection_pbo: Optional[Dict[str, Any]] = None,
+    min_dsr_p: float = DEFAULT_MIN_DSR_P,
 ) -> str:
     """Generate comprehensive markdown report."""
     logger.info("=" * 60)
@@ -908,6 +969,10 @@ def phase6_report(
       f"({len(window_split.evaluation_windows)} windows); "
       f"embargo={window_split.embargo} bars")
     w(f"**Scan Role**: {scan_result.role} (metrics must not be read as final-eval scores)")
+    w(f"**DSR trials**: {getattr(scan_result, 'n_trials', 0):,} "
+      f"(parameter-grid evaluations across selection windows and symbols)")
+    w(f"**Frozen scoring**: Phase 3/4 trade the Phase-2 (strategy, params); "
+      f"evaluation windows are not re-searched and sleeves are not re-picked")
     w(f"**Configuration**: Leverage={config.leverage}x, Interval={config.interval}, "
       f"SL={config.stop_loss_pct}, Fill=next_open")
     w(f"**Costs**: Commission={kc['cm_per_side']*100:.3f}%/side "
@@ -999,9 +1064,9 @@ def phase6_report(
     w(f"## Selection-Span PBO (CSCV)")
     w(f"")
     if selection_pbo:
-        w(f"Probability of Backtest Overfitting on the selection span only "
-          f"(evaluation holdout excluded).  Strategy-level stitched selection "
-          f"equity; understates the full grid search.")
+        w(f"Diagnostic CSCV PBO on the selection span only (evaluation holdout "
+          f"excluded).  Columns are strategy *names*, not the parameter grid.  "
+          f"This is **not** a Phase-2 gate and understates grid-search overfitting.")
         w(f"")
         w(f"| Symbol | PBO | P(OOS loss) | Trials | Partitions | Combinations |")
         w(f"|--------|-----|-------------|--------|------------|--------------|")
@@ -1014,17 +1079,18 @@ def phase6_report(
                   f"{info['n_trials']} | {info['n_partitions']} | {info['n_combinations']} |")
         w(f"")
     else:
-        w(f"PBO not computed for this run.")
+        w(f"PBO was not computed for this run (`--skip-pbo` or no selection-span "
+          f"curves).  No PBO number below should be read as a completed test.")
         w(f"")
 
     # --- Phase 3: Final-eval Analysis ---
     w(f"## Phase 3: Final-Eval Equity (untouched evaluation windows, vs Buy-and-Hold)")
     w(f"")
     if detailed:
-        w(f"Parameters re-fitted on each evaluation training window "
-          f"(tr ≥ {window_split.eval_start_frac:.0%}); only evaluation test "
-          f"windows (from {window_split.evaluation_test_start_frac:.0%}) are scored. "
-          f"Buy-and-hold covers the same evaluation span.  Selection never saw these bars.")
+        w(f"Each row trades the frozen Phase-2 `(strategy, params)` on evaluation "
+          f"test windows (from {window_split.evaluation_test_start_frac:.0%}). "
+          f"Warm-up uses bars before each test start; the grid is not searched "
+          f"again.  Buy-and-hold covers the same evaluation span.")
         w(f"")
         w(f"| Symbol | Strategy | Eval Span | Total Ret | Ann. Ret | Sharpe | Sortino | Max DD | Calmar | Trades | B&H Ret | B&H Sharpe |")
         w(f"|--------|----------|-----------|----------|----------|--------|---------|--------|--------|--------|---------|------------|")
@@ -1044,12 +1110,9 @@ def phase6_report(
     w(f"")
     if portfolios:
         p0 = portfolios[0]
-        w(f"Sleeves aligned on shared timestamps from the evaluation holdout only. "
-          f"At each rebalance the strategy per asset (best trailing eval Sharpe) and "
-          f"the weights use earlier evaluation blocks only; "
-          f"evaluation {p0.equity.index[0]:%Y-%m-%d}→{p0.equity.index[-1]:%Y-%m-%d}. "
-          f"Phase 2 gated candidates on the earlier selection span, so these scores "
-          f"do not reuse the selection OOS.")
+        w(f"One frozen sleeve per symbol (Phase-2 winner). Holdout bars estimate "
+          f"weights only; they do not pick a different strategy. "
+          f"Evaluation {p0.equity.index[0]:%Y-%m-%d}→{p0.equity.index[-1]:%Y-%m-%d}.")
         w(f"")
         w(f"| Portfolio | Ann. Return | Sharpe | Sortino | Max DD | Vol | Calmar |")
         w(f"|-----------|------------|--------|---------|--------|-----|--------|")
@@ -1141,18 +1204,20 @@ def phase6_report(
     w(f"2. **Walk-Forward Validation**: {len(DEFAULT_WF_WINDOWS)} expanding windows; "
       f"{len(window_split.selection_windows)} used for selection, "
       f"{len(window_split.evaluation_windows)} held out for final scores")
-    w(f"   - Parameter optimization ONLY in each window's training slice")
-    w(f"   - Validation gate rejects train/OOS divergence")
-    w(f"   - {window_split.embargo}-bar embargo between train and validation; "
-      f"CPCV callers should pass ``end_frac={window_split.eval_start_frac}`` so folds "
-      f"never observe the evaluation holdout")
+    w(f"   - Parameter optimization ONLY on selection-window training slices")
+    w(f"   - Validation gate rejects train/OOS divergence on the selection span")
+    w(f"   - {window_split.embargo}-bar embargo between train and validation")
+    w(f"   - This pipeline does not run CPCV; final scores use the frozen Phase-2 params")
     w(f"3. **Monte Carlo Perturbation**: Add Gaussian noise (σ=0.2%) to OHLC on the "
       f"*last selection* test window only")
     w(f"4. **OHLC Shuffle**: Randomize O/H/L/C roles within each bar")
     w(f"5. **Block Bootstrap**: Resample contiguous 20-bar blocks with replacement")
-    w(f"6. **Deflated Sharpe Ratio**: Bailey & Lopez de Prado (2014) correction for multiple testing")
-    w(f"7. **Selection-Span PBO**: CSCV PBO reported per symbol on selection equity only")
-    w(f"8. **Final-Eval Reporting**: Phases 3-5 score only the untouched evaluation windows")
+    w(f"6. **Deflated Sharpe Ratio**: Bailey & Lopez de Prado (2014); "
+      f"`n_trials` is the real parameter-grid evaluation count "
+      f"({getattr(scan_result, 'n_trials', 0):,}); Phase 2 requires DSR p ≥ {min_dsr_p}")
+    w(f"7. **Selection-Span PBO**: diagnostic CSCV on strategy names only; not a gate")
+    w(f"8. **Final-Eval Reporting**: Phases 3-5 score the frozen Phase-2 configs "
+      f"on the evaluation windows only")
     w(f"9. **Cost Sensitivity**: Every cost component at 0.5x / 1x / 2x of base")
     w(f"10. **Regime Stability**: Compare first-half vs second-half of the evaluation span")
     w(f"")
@@ -1240,7 +1305,11 @@ def phase6_report(
             "role": scan_result.role,
             "wf_windows": [list(x) for x in scan_result.wf_windows],
             "eval_start_frac": scan_result.eval_start_frac,
+            "n_trials": getattr(scan_result, "n_trials", 0),
+            "min_dsr_p": min_dsr_p,
         },
+        "pbo_computed": bool(selection_pbo),
+        "frozen_params": True,
         "selected_strategies": [
             {
                 "symbol": s.symbol, "strategy": s.strategy,
@@ -1255,10 +1324,12 @@ def phase6_report(
         "eval_detailed": [
             {"symbol": d.symbol, "strategy": d.strategy,
              "eval_start": d.equity.index[0], "eval_end": d.equity.index[-1],
+             "params": list(d.params) if d.params else None,
              "metrics": d.metrics,
              "window_params": [list(f.params) if f.params else None for f in d.windows],
              "window_gated": [f.gated for f in d.windows],
-             "span": "evaluation"}
+             "span": "evaluation",
+             "frozen": True}
             for d in detailed
         ],
         "portfolios": [
@@ -1305,6 +1376,11 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument(
         "--skip-pbo", action="store_true",
         help="Skip selection-span CSCV PBO (faster; still separates windows)",
+    )
+    parser.add_argument(
+        "--min-dsr-p", type=float, default=DEFAULT_MIN_DSR_P,
+        help=(f"Phase-2 DSR probability gate (higher is better; default "
+              f"{DEFAULT_MIN_DSR_P}). Fail-closed: nothing below this passes."),
     )
     args = parser.parse_args(argv)
 
@@ -1379,7 +1455,9 @@ def main(argv: Optional[List[str]] = None):
     )
     gc.collect()
 
-    selection = phase2_select(scan_result, allow_relaxed=args.allow_relaxed)
+    selection = phase2_select(
+        scan_result, min_dsr_p=args.min_dsr_p, allow_relaxed=args.allow_relaxed,
+    )
     require_selection(selection)
     gc.collect()
 
@@ -1422,6 +1500,7 @@ def main(argv: Optional[List[str]] = None):
         elapsed=elapsed,
         window_split=window_split,
         selection_pbo=selection_pbo,
+        min_dsr_p=args.min_dsr_p,
     )
 
     logger.info("=" * 60)
