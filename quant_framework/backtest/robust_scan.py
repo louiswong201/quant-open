@@ -307,6 +307,74 @@ def _bar_returns(equity: np.ndarray) -> np.ndarray:
     return np.diff(eq) / np.maximum(eq[:-1], 1e-10)
 
 
+def planned_grid_trials(
+    strategies: List[str],
+    param_grids: Optional[Dict[str, List[tuple]]],
+    n_windows: int,
+    n_symbols: int,
+) -> int:
+    """Parameter-grid evaluations implied by strategies × windows × symbols."""
+    grids = param_grids if param_grids is not None else DEFAULT_PARAM_GRIDS
+    per_window = sum(len(grids.get(sn, ())) for sn in strategies)
+    return max(1, per_window * max(int(n_windows), 1) * max(int(n_symbols), 1))
+
+
+def _wf_score_from_dsr(sharpe: float, n_trades: int, dsr_p: float) -> float:
+    trade_factor = min(1.0, math.sqrt(max(n_trades, 0) / 30.0))
+    dsr_bonus = 1.0 + max(0.0, dsr_p - 0.5) * 2.0
+    return float(sharpe) * trade_factor * dsr_bonus
+
+
+def recompute_grid_dsr(
+    per_symbol: Dict[str, Dict[str, Any]],
+    n_trials: int,
+    bars_per_year: float,
+    *,
+    trades_key: str = "oos_trades",
+    score_key: str = "wf_score",
+) -> None:
+    """Deflate every scanned Sharpe by the real grid-search trial count.
+
+    ``n_trials`` is the number of parameter combinations actually evaluated
+    (windows × symbols × grid).  Cross-trial Sharpe variance is pooled over
+    every strategy-asset curve so Phase-2 selection across symbols cannot
+    pretend the search was only the ~18 names on one coin.
+
+    Fail-closed: missing moments or too few trades leave ``dsr_p = 0``.
+    """
+    n_trials = max(int(n_trials), 1)
+    items: List[Dict[str, Any]] = []
+    for strats in per_symbol.values():
+        items.extend(strats.values())
+    sharpes = [
+        float(info["sharpe"])
+        for info in items
+        if int(info.get("_dsr_n_obs", 0) or 0) >= 2
+    ]
+    sr_variance = float(np.var(sharpes, ddof=1)) if len(sharpes) > 1 else None
+    for info in items:
+        n_obs = int(info.pop("_dsr_n_obs", 0) or 0)
+        skew = float(info.pop("_dsr_skew", 0.0) or 0.0)
+        kurt = float(info.pop("_dsr_kurt", 3.0) or 3.0)
+        n_trades = int(info.get(trades_key, 0) or 0)
+        info["n_trials"] = n_trials
+        if n_trades < 3 or n_obs < 30:
+            info["dsr_p"] = 0.0
+            if score_key in info:
+                info[score_key] = -1e18
+            continue
+        dsr_p = deflated_sharpe(
+            float(info.get("sharpe", 0.0)), n_trials, n_obs, skew, kurt,
+            bars_per_year=bars_per_year, sr_variance=sr_variance,
+        )
+        info["dsr_p"] = dsr_p
+        if score_key == "wf_score":
+            info[score_key] = _wf_score_from_dsr(float(info.get("sharpe", 0.0)), n_trades, dsr_p)
+        elif score_key == "cpcv_score":
+            pct_pos = float(info.get("pct_splits_positive", 0.0) or 0.0)
+            info[score_key] = float(info.get("sharpe", 0.0)) * pct_pos * (1.0 + max(0.0, dsr_p - 0.5))
+
+
 def _sharpe_moments(bar_ret: np.ndarray, bars_per_year: float) -> Tuple[float, float, float]:
     """``(annualised Sharpe, skewness, raw kurtosis)`` of per-bar returns."""
     if len(bar_ret) < 3:
@@ -464,6 +532,9 @@ class RobustScanResult:
     wf_windows: Tuple[Tuple[float, float, float], ...] = ()
     role: str = "full"  # "selection" | "evaluation" | "full"
     eval_start_frac: Optional[float] = None
+    # Bailey DSR trial count: actual parameter-grid evaluations across
+    # windows and symbols.  ``0`` means DSR has not been deflated yet.
+    n_trials: int = 0
 
     def best_per_symbol(self) -> Dict[str, dict]:
         out = {}
@@ -721,7 +792,8 @@ def _process_one_symbol(
     bpy = costs.get("bars_per_year", 252.0)
     evaluated = [sn for sn in strat_names if oos_ret_vals[sn]]
     stitched_eqs = {sn: stitch_equity_curves(oos_eq_segments[sn]) for sn in evaluated}
-    # DSR trials: the strategies competing on this symbol and the spread of their OOS Sharpes.
+    # Provisional DSR uses this symbol's strategy Sharpes; ``run_robust_scan``
+    # recomputes with the full grid trial count after every symbol finishes.
     trial_sharpes = [_sharpe_moments(_bar_returns(eq), bpy)[0]
                      for eq in stitched_eqs.values() if eq is not None and len(eq) > 30]
     sr_variance = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else None
@@ -731,8 +803,13 @@ def _process_one_symbol(
         r, d, nt = stitched_oos_metrics(oos_ret_vals[sn], oos_dd_vals[sn], oos_nt_vals[sn],
                                         equity_segments=oos_eq_segments[sn])
         sc, ann_r, shrp, dsr_p = robust_score(
-            r, d, nt, oos_total_bars, n_trials=len(evaluated), bars_per_year=bpy,
+            r, d, nt, oos_total_bars, n_trials=max(total_combos, 1), bars_per_year=bpy,
             equity=stitched_eqs[sn], sr_variance=sr_variance)
+        n_obs, skew, kurt = oos_total_bars, 0.0, 3.0
+        eq = stitched_eqs[sn]
+        if eq is not None and len(eq) > 30:
+            _sh, skew, kurt = _sharpe_moments(_bar_returns(eq), bpy)
+            n_obs = len(eq) - 1
         wf_scores[sn] = sc
         sym_results[sn] = {
             "params": best_params_last[sn],
@@ -740,8 +817,10 @@ def _process_one_symbol(
             "gen_gap_mean": float(np.mean(gap_vals[sn])) if gap_vals[sn] else 0.0,
             "oos_ret": r, "oos_dd": d, "oos_trades": nt,
             "ann_ret": ann_r, "sharpe": shrp, "dsr_p": dsr_p, "wf_score": sc,
+            "n_trials": max(total_combos, 1),
             "mc_mean": 0.0, "mc_std": 0.0, "mc_pct_positive": 0.0,
             "shuffle_mean": 0.0, "bootstrap_mean": 0.0,
+            "_dsr_n_obs": int(n_obs), "_dsr_skew": float(skew), "_dsr_kurt": float(kurt),
         }
 
     if wf_scores:
@@ -965,6 +1044,11 @@ def run_robust_scan(
     result.wf_windows = tuple(windows)
     result.role = role
     result.eval_start_frac = eval_start_frac
+    planned = planned_grid_trials(strat_names, param_grids, len(windows), n_symbols)
+    result.n_trials = max(int(total_combos), planned, 1)
+    recompute_grid_dsr(result.per_symbol, result.n_trials, costs.get("bars_per_year", 252.0))
+    logger.info("[WF] DSR n_trials=%d (grid evaluations across %d windows × %d symbols)",
+                result.n_trials, len(windows), n_symbols)
     return result
 
 
@@ -1027,6 +1111,7 @@ class CPCVResult:
     total_combos: int = 0
     n_splits: int = 0
     elapsed_seconds: float = 0.0
+    n_trials: int = 0
 
     def best_per_symbol(self) -> Dict[str, dict]:
         out = {}
@@ -1238,9 +1323,6 @@ def run_cpcv_scan(
         evaluated = [sn for sn in strat_names if oos_rets[sn]]
         pooled = {sn: np.concatenate(oos_bar_rets[sn]) for sn in evaluated}
         moments = {sn: _sharpe_moments(pooled[sn], bpy) for sn in evaluated}
-        # DSR trials: the strategies competing on this symbol and the spread of their OOS Sharpes.
-        trial_sharpes = [m[0] for m in moments.values()]
-        sr_variance = float(np.var(trial_sharpes, ddof=1)) if len(trial_sharpes) > 1 else None
         n_distinct_test_bars = int(test_bar_mask.sum())
         test_years = max(0.1, float(np.mean(split_test_bars)) / bpy) if split_test_bars else 0.1
 
@@ -1254,15 +1336,14 @@ def run_cpcv_scan(
             growth = 1.0 + avg_ret / 100.0
             ann_r = (growth ** (1.0 / test_years) - 1.0) * 100.0 if growth > 0 else -100.0
             if total_nt < 3:
-                shrp, dsr_p = 0.0, 0.0
+                shrp, skew, kurt = 0.0, 0.0, 3.0
             else:
                 shrp, skew, kurt = moments[sn]
-                dsr_p = deflated_sharpe(shrp, len(evaluated), n_distinct_test_bars, skew, kurt,
-                                        bars_per_year=bpy, sr_variance=sr_variance)
-
-            cpcv_score = shrp * pct_pos * (1.0 + max(0.0, dsr_p - 0.5))
+            dsr_p = 0.0
+            cpcv_score = shrp * pct_pos
 
             mc_vals = mc_rets_all[sn]
+            n_obs = int(len(pooled[sn])) if sn in pooled else n_distinct_test_bars
             sym_results[sn] = {
                 "params": best_params_all[sn],
                 "oos_ret_mean": avg_ret,
@@ -1279,10 +1360,20 @@ def run_cpcv_scan(
                 "mc_pct_positive": (
                     sum(1 for x in mc_vals if x > 0) / max(1, len(mc_vals))
                 ),
+                "_dsr_n_obs": n_obs, "_dsr_skew": float(skew), "_dsr_kurt": float(kurt),
             }
 
         result.per_symbol[sym] = sym_results
 
     result.total_combos = total_combos
     result.elapsed_seconds = time.time() - t0
+    n_cpcv_symbols = max(1, len(result.per_symbol))
+    planned = planned_grid_trials(
+        strat_names, param_grids, max(result.n_splits, 1), n_cpcv_symbols,
+    )
+    result.n_trials = max(int(total_combos), planned, 1)
+    recompute_grid_dsr(
+        result.per_symbol, result.n_trials, bpy,
+        trades_key="oos_trades_total", score_key="cpcv_score",
+    )
     return result
