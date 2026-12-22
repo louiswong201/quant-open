@@ -259,6 +259,12 @@ def backtest_multi_tf(
 
     config = _config_for_interval(config, finest)
     costs = config_to_kernel_costs(config)
+    if costs.get("funding_mode") == "historical":
+        for iv, data in tf_data.items():
+            if _fine_funding(data) is None:
+                raise ValueError(
+                    f"funding_mode='historical' requires funding_rate on {iv} bars"
+                )
 
     tf_ohlc: Dict[str, Tuple[np.ndarray, ...]] = {}
     tf_ts: Dict[str, np.ndarray] = {}
@@ -413,6 +419,9 @@ def _slice_tf_data_by_time(
             "c": c[s:e], "o": o[s:e], "h": h[s:e], "l": l[s:e],
             "timestamps": ts[s:e],
         }
+        fr = _fine_funding(data)
+        if fr is not None:
+            sliced[iv]["funding"] = fr[s:e]
     return sliced
 
 

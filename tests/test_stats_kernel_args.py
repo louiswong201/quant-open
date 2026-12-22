@@ -27,7 +27,8 @@ def _trending_ohlc(n=1500, seed=7, drift=0.002, vol=0.01):
     spread = np.abs(rng.standard_normal(n)) * 0.003 * close
     high = np.maximum(close, open_) + spread
     low = np.minimum(close, open_) - spread
-    return {"c": close, "o": open_, "h": high, "l": low}
+    return {"c": close, "o": open_, "h": high, "l": low,
+            "funding": np.zeros(n, dtype=np.float64)}
 
 
 @pytest.fixture(scope="module")

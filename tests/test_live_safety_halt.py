@@ -155,6 +155,49 @@ def test_filling_the_gap_recovers_without_operator():
     assert health["feed_healthy"] is True
 
 
+def test_reconnect_window_fill_does_not_drop_middle_bars():
+    """REST merge writes holes into the window before those bars are ingested.
+
+    Recovery must wait until the strategy has been given every missing bar.
+    """
+    from quant_framework.live.price_feed import BinanceCombinedFeed, _merge_window_with_klines
+
+    mgr = PriceFeedManager(interval="1m")
+    feed = BinanceCombinedFeed("BTCUSDT", ["1m"])
+    got = []
+    mgr.on_bar(lambda b: got.append(b.timestamp))
+    mgr._multi_tf_feeds["BTCUSDT"] = feed
+
+    async def go():
+        async def ingest(minutes):
+            for k in minutes:
+                bar = _bar(k)
+                key = f"{bar.symbol}:{bar.interval}"
+                state = mgr._feed_state.setdefault(
+                    key, mgr._blank_state(interval="1m", symbol=bar.symbol),
+                )
+                await mgr._ingest_bar(key, state, bar)
+
+        await ingest((0, 1, 2, 6, 7))
+        assert mgr.is_halted("BTCUSDT") is True
+        for k in (0, 1, 2, 6, 7):
+            feed._windows["1m"].append(_bar(k))
+        klines = []
+        for k in range(0, 10):
+            ts = int((T0 + k * M).timestamp() * 1000)
+            klines.append([ts, 1, 1, 1, 1, 1, ts + 59_999])
+        added = _merge_window_with_klines(feed._windows["1m"], "BTCUSDT", "1m", klines)
+        assert [int((b.timestamp - T0).total_seconds() // 60) for b in added] == [3, 4, 5, 8, 9]
+        for bar in added:
+            key = f"{bar.symbol}:{bar.interval}"
+            await mgr._ingest_bar(key, mgr._feed_state[key], bar)
+
+    asyncio.run(go())
+    assert _minutes(got) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert mgr.is_halted("BTCUSDT") is False
+    assert mgr.get_health()["feed_healthy"] is True
+
+
 def test_recover_if_gap_filled_refuses_while_hole_remains():
     mgr, _got = _run_gap_sequence((0, 1, 2, 6))
     recovered = asyncio.run(mgr.recover_if_gap_filled("BTCUSDT", "1m"))

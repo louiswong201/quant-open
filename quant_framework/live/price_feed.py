@@ -1076,15 +1076,14 @@ class PriceFeedManager:
         return keys
 
     def _known_timestamps(self, key: str, state: Dict[str, Any]) -> List[float]:
+        """Timestamps the strategy has been given, or that are buffered for replay.
+
+        The rolling window is not used.  Reconnect backfill inserts missing
+        bars into the window before those bars are ingested; treating the
+        window as complete used to resume the halt on the first recovered
+        bar and then drop the later recovered bars as out of order.
+        """
         stamps: List[float] = []
-        symbol = self._state_symbol(key, state)
-        interval = state.get("interval")
-        try:
-            window = self.get_window(symbol, interval if ":" in key else None)
-        except Exception:
-            window = None
-        if window is not None and not window.empty and "date" in window.columns:
-            stamps.extend(_ts_key(ts) for ts in window["date"].tolist())
         for bar in state.get("pending_bars") or []:
             stamps.append(_ts_key(bar.timestamp))
         last_bar = state.get("last_bar_ts")

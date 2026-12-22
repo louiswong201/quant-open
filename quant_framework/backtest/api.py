@@ -163,7 +163,11 @@ def _normalize_multi_data(data):
     """Normalize user data input to {sym: {c,o,h,l}} format."""
     if isinstance(data, pd.DataFrame):
         c, o, h, l = _parse_data(data)
-        return {"_": {"c": c, "o": o, "h": h, "l": l}}, ["_"]
+        packed = {"c": c, "o": o, "h": h, "l": l}
+        fr = _parse_funding(data)
+        if fr is not None:
+            packed["funding"] = fr
+        return {"_": packed}, ["_"]
 
     if isinstance(data, dict):
         first_val = next(iter(data.values()))
@@ -177,10 +181,10 @@ def _normalize_multi_data(data):
             for sym, df in data.items():
                 c, o, h, l = _parse_data(df)
                 packed = {"c": c, "o": o, "h": h, "l": l}
-            fr = _parse_funding(df)
-            if fr is not None:
-                packed["funding"] = fr
-            out[sym] = packed
+                fr = _parse_funding(df)
+                if fr is not None:
+                    packed["funding"] = fr
+                out[sym] = packed
             return out, list(data.keys())
 
     raise TypeError(f"data must be a dict or DataFrame, got {type(data)}")

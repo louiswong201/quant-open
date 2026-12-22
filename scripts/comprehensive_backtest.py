@@ -995,7 +995,7 @@ def phase6_report(
     w(f"**Costs**: Commission={kc['cm_per_side']*100:.3f}%/side "
       f"(maker_ratio={config.maker_ratio:.0%}), "
       f"Slippage={kc['slip_buy_bps']:.1f}bps (leverage-scaled), "
-      f"Funding={config.daily_funding_rate*100:.3f}%/day on notional")
+      f"Funding={'historical signed USDT-M settlements' if kc.get('funding_mode') == 'historical' else f'{config.daily_funding_rate*100:.3f}%/day both sides'}")
     w(f"")
 
     # --- Executive Summary ---

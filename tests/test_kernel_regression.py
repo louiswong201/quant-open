@@ -192,7 +192,7 @@ class TestScanAllKernels:
 
     def test_all_strategies_present(self, ohlc, config):
         c, o, h, l = ohlc
-        results = scan_all_kernels(c, o, h, l, config)
+        results = scan_all_kernels(c, o, h, l, config, funding=np.zeros(len(c)))
         for name in KERNEL_NAMES:
             assert name in results, f"{name} missing from scan results"
             assert "params" in results[name]
@@ -246,9 +246,10 @@ class TestCPCVSplits:
 class TestPortfolioBacktest:
     def test_equal_weight_portfolio(self, ohlc):
         c, o, h, l = ohlc
+        zeros = np.zeros(len(c))
         data = {
-            "A": {"c": c, "o": o, "h": h, "l": l},
-            "B": {"c": c * 1.01, "o": o * 1.01, "h": h * 1.01, "l": l * 1.01},
+            "A": {"c": c, "o": o, "h": h, "l": l, "funding": zeros},
+            "B": {"c": c * 1.01, "o": o * 1.01, "h": h * 1.01, "l": l * 1.01, "funding": zeros},
         }
         allocations = {"A": ("MA", (10, 50)), "B": ("RSI", (14, 30, 70))}
         result = backtest_portfolio(allocations, data)
@@ -261,7 +262,7 @@ class TestPortfolioBacktest:
 
     def test_custom_weights(self, ohlc):
         c, o, h, l = ohlc
-        data = {"X": {"c": c, "o": o, "h": h, "l": l}}
+        data = {"X": {"c": c, "o": o, "h": h, "l": l, "funding": np.zeros(len(c))}}
         allocations = {"X": ("MA", (10, 50))}
         result = backtest_portfolio(allocations, data, weights={"X": 1.0})
         assert result.weights["X"] == 1.0
@@ -272,7 +273,7 @@ class TestPortfolioBacktest:
 class TestBacktestDetailed:
     def test_equity_curve_length(self, ohlc):
         c, o, h, l = ohlc
-        data = {"c": c, "o": o, "h": h, "l": l}
+        data = {"c": c, "o": o, "h": h, "l": l, "funding": np.zeros(len(c))}
         result = backtest("MA", (10, 50), data, detailed=True)
         assert isinstance(result, BacktestResult)
         assert result.equity is not None
@@ -319,7 +320,7 @@ class TestKernelAdapter:
 class TestOptimizeCPCV:
     def test_cpcv_method(self, ohlc):
         c, o, h, l = ohlc
-        data = {"c": c, "o": o, "h": h, "l": l}
+        data = {"c": c, "o": o, "h": h, "l": l, "funding": np.zeros(len(c))}
         result = optimize(data, strategies=["MA", "RSI"], method="cpcv")
         assert result.best.strategy in ("MA", "RSI")
         assert result.total_combos > 0

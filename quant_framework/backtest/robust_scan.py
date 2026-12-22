@@ -560,8 +560,17 @@ _WARM_BASE_FLOOR = 0.1
 def _kernel_kwargs(costs: Dict[str, Any], funding=None) -> Dict[str, Any]:
     keys = ("sb", "ss", "cm", "lev", "dc", "dc_short", "sl", "pfrac", "sl_slip")
     kw: Dict[str, Any] = {k: costs.get(k, 0.0) for k in keys}
+    if costs.get("funding_mode", "constant_unsigned") == "historical" and funding is None:
+        raise ValueError(
+            "funding_mode='historical' requires a per-bar funding array. "
+            "crypto() does not charge a constant rate."
+        )
     if funding is not None:
-        kw["funding"] = funding
+        arr = np.ascontiguousarray(funding, dtype=np.float64)
+        scale = float(costs.get("funding_scale", 1.0))
+        if scale != 1.0:
+            arr = np.ascontiguousarray(arr * scale, dtype=np.float64)
+        kw["funding"] = arr
     return kw
 
 

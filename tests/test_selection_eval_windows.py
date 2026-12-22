@@ -77,6 +77,7 @@ def _synth(n=600, seed=1):
         "o": np.ascontiguousarray(open_),
         "h": np.ascontiguousarray(high),
         "l": np.ascontiguousarray(low),
+        "funding": np.zeros(n, dtype=np.float64),
     }
 
 

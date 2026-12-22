@@ -268,6 +268,8 @@ def test_wfo_multi_tf_deflates_with_the_bar_year(monkeypatch):
 
     monkeypatch.setattr(mtf, "deflated_sharpe", _capture)
     h1, h4 = _hourly_and_4h(n_hours=24 * 40)
+    h4 = h4.copy()
+    h4["funding_rate"] = 0.0
     wfo_multi_tf(
         {"4h": ("MA", (5, 20))}, {"4h": h4.set_index("date")},
         BacktestConfig.crypto(interval="4h"),

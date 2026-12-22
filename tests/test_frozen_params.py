@@ -45,12 +45,18 @@ def _ohlcv_df(n=800, seed=3, start="2024-01-01"):
         "low": np.minimum(open_, close) * 0.996,
         "close": close,
         "volume": rng.uniform(1e3, 2e3, n),
+        "funding_rate": np.zeros(n),
     })
 
 
 def _arrays(df):
-    return {k: np.ascontiguousarray(df[col].values, dtype=np.float64)
-            for k, col in (("c", "close"), ("o", "open"), ("h", "high"), ("l", "low"))}
+    out = {k: np.ascontiguousarray(df[col].values, dtype=np.float64)
+           for k, col in (("c", "close"), ("o", "open"), ("h", "high"), ("l", "low"))}
+    if "funding_rate" in df.columns:
+        out["funding"] = np.ascontiguousarray(df["funding_rate"].values, dtype=np.float64)
+    else:
+        out["funding"] = np.zeros(len(df), dtype=np.float64)
+    return out
 
 
 def _synth(n=600, seed=1):
@@ -62,6 +68,7 @@ def _synth(n=600, seed=1):
         "o": np.ascontiguousarray(open_),
         "h": np.ascontiguousarray(np.maximum(open_, close) * 1.002),
         "l": np.ascontiguousarray(np.minimum(open_, close) * 0.998),
+        "funding": np.zeros(n, dtype=np.float64),
     }
 
 

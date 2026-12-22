@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -272,22 +273,24 @@ class DataManager:
         if df is None or df.empty:
             return df
 
-        try:
-            from .funding_rates import FundingRateLoader
-            loader = FundingRateLoader(data_dir=funding_data_dir or self.dataset.data_dir)
-            funding_df = loader.load(symbol)
-            if funding_df is not None and not funding_df.empty:
-                df = df.copy()
-                # map_to_bars aligns 8h funding to arbitrary bar timestamps
-                df["funding_rate"] = loader.map_to_bars(
-                    funding_df, pd.to_datetime(df["date"]),
-                )
-            else:
-                df = df.copy()
-                df["funding_rate"] = 0.0
-        except Exception as e:
-            logger.warning("Failed to load funding rates for %s: %s", symbol, e)
-            df = df.copy()
-            df["funding_rate"] = 0.0
-
+        from .funding_rates import FundingRateLoader
+        cache_dir = funding_data_dir or str(Path(self.dataset.data_dir) / "funding")
+        loader = FundingRateLoader(cache_dir=cache_dir)
+        cache_path = loader._cache_path(symbol)
+        if not cache_path.exists():
+            raise ValueError(
+                f"no funding history for {symbol} at {cache_path}. "
+                "Historical funding must be summed onto each bar; "
+                "a missing file is not treated as a zero rate."
+            )
+        funding_df = pd.read_parquet(cache_path)
+        if funding_df is None or funding_df.empty:
+            raise ValueError(f"funding history for {symbol} is empty")
+        df = df.copy()
+        df["funding_rate"] = np.asarray(
+            FundingRateLoader.settlements_to_bars(
+                funding_df, pd.to_datetime(df["date"]).to_numpy(),
+            ),
+            dtype=float,
+        )
         return df

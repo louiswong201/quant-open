@@ -56,8 +56,11 @@ def _ohlcv_df(n=800, seed=3, start="2024-01-01"):
 
 
 def _arrays(df):
-    return {k: np.ascontiguousarray(df[col].values, dtype=np.float64)
-            for k, col in (("c", "close"), ("o", "open"), ("h", "high"), ("l", "low"))}
+    out = {k: np.ascontiguousarray(df[col].values, dtype=np.float64)
+           for k, col in (("c", "close"), ("o", "open"), ("h", "high"), ("l", "low"))}
+    if "funding_rate" in df.columns:
+        out["funding"] = np.ascontiguousarray(df["funding_rate"].values, dtype=np.float64)
+    return out
 
 
 # ---------------------------------------------------------------------------

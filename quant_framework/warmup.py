@@ -134,7 +134,7 @@ def _do_warmup(verbose: bool = True) -> None:
     if verbose:
         sys.stdout.write(f"\r  [{total}/{total}] Compiling scan_all_kernels ...\n")
         sys.stdout.flush()
-    scan_all_kernels(c, o, h, l, config)
+    scan_all_kernels(c, o, h, l, config, funding=np.zeros(len(c)))
 
     # Phase 2: robustness layer
     if verbose:
