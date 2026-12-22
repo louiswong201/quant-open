@@ -13,6 +13,10 @@ Phase 4: Portfolio of those frozen sleeves (weights from earlier eval bars)
 Phase 5: Cost Sensitivity & Regime Analysis (evaluation span)
 Phase 6: Report Generation (includes per-symbol selection-span PBO)
 
+Default scoring is nested: each outer walk-forward test re-runs selection
+on bars strictly before that test, freezes those params, and scores only
+the outer test.  ``--single-holdout`` keeps the older one-cut path.
+
 Selection vs evaluation are hard-separated by
 ``split_selection_eval_windows`` (default cut at 70% of the bar index):
 
@@ -1378,6 +1382,227 @@ def phase6_report(
 #  Main Pipeline
 # ===========================================================================
 
+# ===========================================================================
+#  Nested outer evaluation
+# ===========================================================================
+
+def _common_bar_count(data: Dict[str, Dict[str, np.ndarray]]) -> int:
+    lengths = {sym: len(D["c"]) for sym, D in data.items()}
+    if len(set(lengths.values())) != 1:
+        raise SystemExit(
+            "Nested outer evaluation needs every symbol on the same bar count; "
+            f"got {lengths}."
+        )
+    return next(iter(lengths.values()))
+
+
+def _prefix_data(
+    data: Dict[str, Dict[str, np.ndarray]],
+    end: int,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    return {sym: {k: v[:end] for k, v in D.items()} for sym, D in data.items()}
+
+
+def nested_outer_folds(
+    data: Dict[str, Dict[str, np.ndarray]],
+    dates: Dict[str, pd.DatetimeIndex],
+    config: BacktestConfig,
+    *,
+    fast: bool = False,
+    min_dsr_p: float = DEFAULT_MIN_DSR_P,
+    allow_relaxed: bool = False,
+    embargo: int = DEFAULT_EMBARGO,
+    windows: Optional[List[Tuple[float, float, float]]] = None,
+) -> Dict[str, Any]:
+    """Re-select on each outer fold using only bars before that fold's test.
+
+    The outer tests are the walk-forward test spans.  For a test that starts
+    at bar ``test_start``, selection sees ``[0, test_start - embargo)`` only.
+    Frozen Phase-2 params are then traded on the outer test.  A fold with no
+    passer stays flat.  Outer-test prices never choose the strategy.
+    """
+    n = _common_bar_count(data)
+    src = list(windows) if windows is not None else list(DEFAULT_WF_WINDOWS)
+    folds: List[Dict[str, Any]] = []
+    logger.info("=" * 60)
+    logger.info("NESTED OUTER EVALUATION")
+    logger.info(f"  {len(src)} outer tests; each selection sees only the prefix before its test")
+    logger.info("=" * 60)
+
+    for tr_pct, va_pct, te_pct in src:
+        test_start = int(n * va_pct)
+        test_end = min(int(n * te_pct), n)
+        prefix_end = test_start - int(embargo)
+        fold: Dict[str, Any] = {
+            "test_start_frac": va_pct,
+            "test_end_frac": te_pct,
+            "test_start": test_start,
+            "test_end": test_end,
+            "prefix_end": prefix_end,
+            "n_pass": 0,
+            "mode": "none",
+            "selected": [],
+            "sleeves": {},
+        }
+        if prefix_end < 200 or test_end - test_start < 20:
+            fold["skip"] = "prefix or test too short"
+            folds.append(fold)
+            logger.info(f"  skip test [{va_pct:.0%}, {te_pct:.0%}): {fold['skip']}")
+            continue
+
+        prefix = _prefix_data(data, prefix_end)
+        scan = run_robust_scan(
+            symbols=list(prefix.keys()),
+            data=prefix,
+            config=config,
+            strategies=KERNEL_NAMES,
+            wf_windows=list(DEFAULT_WF_WINDOWS),
+            embargo=embargo,
+            n_mc_paths=10 if fast else 30,
+            mc_noise_std=0.002,
+            n_shuffle_paths=8 if fast else 20,
+            n_bootstrap_paths=8 if fast else 20,
+            bootstrap_block=20,
+            role="selection",
+            parallel_symbols="serial",
+        )
+        selection = phase2_select(
+            scan, min_dsr_p=min_dsr_p, allow_relaxed=allow_relaxed,
+        )
+        fold["n_trials"] = int(getattr(scan, "n_trials", 0))
+        fold["mode"] = selection.mode
+        fold["n_pass"] = len(selection.strategies)
+        # One frozen sleeve per symbol: the highest Phase-2 score on this prefix.
+        chosen: Dict[str, SelectedStrategy] = {}
+        for s in selection.strategies:
+            if s.symbol not in chosen:
+                chosen[s.symbol] = s
+        fold["selected"] = [
+            {"symbol": s.symbol, "strategy": s.strategy,
+             "params": list(s.params) if s.params is not None else None,
+             "dsr_p": s.dsr_p, "sharpe": s.sharpe}
+            for s in chosen.values()
+        ]
+        split = [(prefix_end, test_start, test_start, test_end)]
+        for sym, s in chosen.items():
+            eq, nt = frozen_eval_equity(
+                s.strategy, tuple(s.params), data[sym], dates[sym], config, split,
+            )
+            fold["sleeves"][sym] = {
+                "strategy": s.strategy,
+                "params": list(s.params) if s.params is not None else None,
+                "n_trades": nt,
+                "equity": eq,
+            }
+        logger.info(
+            f"  test [{va_pct:.0%}, {te_pct:.0%}) prefix_end={prefix_end} "
+            f"pass={fold['n_pass']} mode={fold['mode']} sleeves={len(fold['sleeves'])}"
+        )
+        folds.append(fold)
+
+    return {"n_bars": n, "embargo": embargo, "folds": folds}
+
+
+def stitch_nested_equity(nested: Dict[str, Any], dates: Dict[str, pd.DatetimeIndex]) -> pd.Series:
+    """Equal-weight the frozen sleeves that each outer fold actually selected.
+
+    A fold with no sleeve contributes a flat segment.  Weights do not use
+    the outer-test returns.
+    """
+    parts: List[pd.Series] = []
+    level = 1.0
+    for fold in nested["folds"]:
+        sleeves = fold.get("sleeves") or {}
+        if not sleeves:
+            # Flat placeholder on the first symbol's test timestamps.
+            sym = next(iter(dates))
+            idx = dates[sym][fold["test_start"]:fold["test_end"]]
+            if len(idx) == 0:
+                continue
+            seg = pd.Series(np.full(len(idx), level), index=idx)
+            parts.append(seg)
+            continue
+        frame = pd.DataFrame({sym: info["equity"] for sym, info in sleeves.items()}).dropna()
+        if frame.empty:
+            continue
+        rets = frame.pct_change().fillna(0.0)
+        port = (1.0 + rets.mean(axis=1)).cumprod()
+        port = port / float(port.iloc[0]) * level
+        level = float(port.iloc[-1])
+        parts.append(port)
+    if not parts:
+        return pd.Series(dtype=np.float64)
+    out = pd.concat(parts)
+    return out[~out.index.duplicated(keep="last")]
+
+
+def write_nested_report(
+    nested: Dict[str, Any],
+    equity: pd.Series,
+    config: BacktestConfig,
+    *,
+    fast: bool,
+    relaxed: bool,
+) -> str:
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(REPORT_DIR, f"nested_outer_{ts}.md")
+    metrics = equity_metrics(equity.to_numpy(dtype=float), config.bars_per_year) if len(equity) > 1 else {}
+    lines = [
+        "# Nested outer evaluation",
+        "",
+        "Each outer fold re-runs selection on bars strictly before that fold's test, "
+        "freezes the Phase-2 params, and scores only that test. "
+        "This is not the single 70% holdout.",
+        "",
+        f"**Mode**: {'FAST' if fast else 'FULL'}{' | RELAXED' if relaxed else ''}",
+        f"**Bars**: {nested['n_bars']}",
+        f"**Embargo**: {nested['embargo']}",
+        f"**Stitched Sharpe**: {metrics.get('sharpe', float('nan')):+.3f}" if metrics else "**Stitched Sharpe**: n/a",
+        f"**Stitched return**: {metrics.get('ret_pct', float('nan')):+.2f}%" if metrics else "",
+        "",
+        "| Test | Prefix end | Pass | Mode | Sleeves |",
+        "|---|---:|---:|---|---|",
+    ]
+    payload_folds = []
+    for fold in nested["folds"]:
+        names = ", ".join(
+            f"{s['symbol']}:{s['strategy']}" for s in fold.get("selected") or []
+        ) or "—"
+        lines.append(
+            f"| [{fold['test_start_frac']:.0%}, {fold['test_end_frac']:.0%}) | "
+            f"{fold['prefix_end']} | {fold['n_pass']} | {fold['mode']} | {names} |"
+        )
+        payload_folds.append({
+            k: fold[k] for k in (
+                "test_start_frac", "test_end_frac", "test_start", "test_end",
+                "prefix_end", "n_pass", "mode", "selected",
+            )
+        } | {"n_trials": fold.get("n_trials", 0), "skip": fold.get("skip")})
+    lines += [
+        "",
+        "A fold with no passer is flat. Outer-test bars are not used to choose the sleeve.",
+        "Strict mode stops when every fold fails the DSR gate. "
+        "A RELAXED run is not a validated result.",
+        "",
+    ]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    json_path = path.replace(".md", ".json")
+    with open(json_path, "w") as f:
+        json.dump({
+            "nested": True,
+            "fast": fast,
+            "relaxed": relaxed,
+            "n_bars": nested["n_bars"],
+            "embargo": nested["embargo"],
+            "stitched": metrics,
+            "folds": payload_folds,
+        }, f, indent=2, default=str)
+    logger.info(f"  Nested report saved: {path}")
+    return path
+
+
 def main(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(description="Comprehensive Backtest Pipeline")
     parser.add_argument("--fast", action="store_true", help="Fast mode (fewer MC/bootstrap paths)")
@@ -1400,6 +1625,11 @@ def main(argv: Optional[List[str]] = None):
         "--min-dsr-p", type=float, default=DEFAULT_MIN_DSR_P,
         help=(f"Phase-2 DSR probability gate (higher is better; default "
               f"{DEFAULT_MIN_DSR_P}). Fail-closed: nothing below this passes."),
+    )
+    parser.add_argument(
+        "--single-holdout", action="store_true",
+        help="Score the single 70% holdout instead of nested outer folds. "
+             "The default re-selects on each outer fold using only earlier bars.",
     )
     args = parser.parse_args(argv)
 
@@ -1473,6 +1703,27 @@ def main(argv: Optional[List[str]] = None):
     # === Run Pipeline ===
     audit = phase0_data_audit(dfs)
     gc.collect()
+
+    if not args.single_holdout:
+        nested = nested_outer_folds(
+            data_arrays, dates, config,
+            fast=args.fast, min_dsr_p=args.min_dsr_p,
+            allow_relaxed=args.allow_relaxed,
+        )
+        equity = stitch_nested_equity(nested, dates)
+        relaxed = any(f.get("mode") == "relaxed" for f in nested["folds"])
+        report_path = write_nested_report(
+            nested, equity, config, fast=args.fast, relaxed=relaxed,
+        )
+        any_pass = any(f.get("n_pass", 0) > 0 for f in nested["folds"])
+        if not any_pass:
+            raise SystemExit(
+                "No outer fold passed the Phase 2 filters. "
+                f"Nested report: {report_path}. Re-run with --allow-relaxed "
+                "to score weaker candidates; that run is labelled RELAXED."
+            )
+        logger.info(f"NESTED COMPLETE. Report: {report_path}")
+        return
 
     scan_result = phase1_robust_scan(
         data_arrays, config, window_split=window_split, fast=args.fast,
