@@ -120,13 +120,13 @@ def test_main_requires_funding_rate_column(monkeypatch, tmp_path):
 
 def test_main_stops_when_nothing_passes(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
-        _run_main(monkeypatch, tmp_path, ["--fast"])
+        _run_main(monkeypatch, tmp_path, ["--fast", "--single-holdout"])
     assert exc.value.code not in (0, None)
     assert not (tmp_path / "reports").exists()
 
 
 def test_main_relaxed_run_is_labelled_everywhere(monkeypatch, tmp_path, caplog):
-    _run_main(monkeypatch, tmp_path, ["--fast", "--allow-relaxed"])
+    _run_main(monkeypatch, tmp_path, ["--fast", "--allow-relaxed", "--single-holdout"])
     report = next((tmp_path / "reports").glob("*.md")).read_text()
     payload = json.loads(next((tmp_path / "reports").glob("*.json")).read_text())
     assert "RELAXED MODE" in report
@@ -291,7 +291,7 @@ def test_main_uses_selection_windows_only_for_phase1(monkeypatch, tmp_path):
     monkeypatch.setattr(cb, "CRYPTO_SYMBOLS", ["BTC"])
     monkeypatch.setattr(cb, "phase1_robust_scan", fake_scan)
     monkeypatch.setattr(cb, "selection_span_pbo", lambda *a, **k: {})
-    monkeypatch.setattr(sys, "argv", ["comprehensive_backtest.py", "--fast", "--skip-pbo"])
+    monkeypatch.setattr(sys, "argv", ["comprehensive_backtest.py", "--fast", "--skip-pbo", "--single-holdout"])
     cb.main()
     split = _window_split()
     assert captured["windows"] == list(split.selection_windows)
