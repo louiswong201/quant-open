@@ -77,7 +77,8 @@ def test_kernel_return_strictly_decreases_with_commission():
     df = _ohlcv()
     c, o, h, l = (df[k].values for k in ("close", "open", "high", "low"))
     base = BacktestConfig.crypto(stop_loss_pct=0.4)
-    results = [run_kernel_detailed("MA", (5, 20), c, o, h, l, _with_commission(base, r)) for r in RATES]
+    zeros = np.zeros(len(c))
+    results = [run_kernel_detailed("MA", (5, 20), c, o, h, l, _with_commission(base, r), funding=zeros) for r in RATES]
     assert all(res.n_trades > 10 for res in results)
     rets = [res.ret_pct for res in results]
     assert rets[0] > rets[1] > rets[2], rets

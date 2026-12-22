@@ -640,6 +640,8 @@ class BacktestEngine:
         funding = None
         if "funding_rate" in data.columns:
             funding = _to_f64(data["funding_rate"].values)
+        from .kernels import require_funding_for_config
+        funding = require_funding_for_config(self.config, funding)
         ret_pct, max_dd_pct, n_trades, eq, _fpos, _ = eval_kernel_detailed(
             kernel_name, kernel_params, c, o, h, l,
             costs["sb"], costs["ss"], costs["cm"], costs["lev"], costs["dc"],

@@ -345,6 +345,8 @@ def test_unified_sharpe_counts_flat_bars():
 
 def test_run_kernel_passes_cost_args_by_keyword():
     df = _walk(400)
+    df = df.copy()
+    df["funding_rate"] = 0.0
     cfg = BacktestConfig.crypto(stop_loss_pct=0.3, interval="1d")
 
     class _Kernel(BaseStrategy):
@@ -360,6 +362,7 @@ def test_run_kernel_passes_cost_args_by_keyword():
     ret, _dd, nt, *_ = eval_kernel_detailed(
         "MA", (5, 20), *arrays, k["sb"], k["ss"], k["cm"], k["lev"], k["dc"],
         dc_short=k["dc_short"], sl=k["sl"], pfrac=k["pfrac"], sl_slip=k["sl_slip"],
+        funding=np.zeros(len(df)),
     )
     assert nt > 0
     assert out["ret_pct"] == pytest.approx(ret)

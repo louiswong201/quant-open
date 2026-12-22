@@ -306,6 +306,23 @@ def _scaled_funding(funding, costs: dict):
     return _funding_array(funding, len(funding), costs.get("funding_scale", 1.0))
 
 
+def require_funding_for_config(config, funding):
+    """Fail closed when ``crypto()`` is asked to run without a funding array.
+
+    Historical mode sets ``dc=0``.  A missing array would otherwise charge
+    nothing and look like a free perpetual.
+    """
+    if getattr(config, "funding_mode", "constant_unsigned") != "historical":
+        return funding
+    if funding is None:
+        raise ValueError(
+            "funding_mode='historical' requires a per-bar funding array. "
+            "crypto() does not charge a constant rate. Pass funding, or use "
+            "BacktestConfig.crypto_constant_funding_stress()."
+        )
+    return funding
+
+
 def eval_kernel(name, params, c, o, h, l, sb, ss, cm, lev, dc, *, dc_short=0.0, sl=0.80, pfrac=1.0, sl_slip=0.0, funding=None):
     """Dispatch to the Rust kernel.
 
@@ -500,6 +517,7 @@ def run_kernel(
     funding=None,
 ) -> KernelResult:
     """Run a single named kernel with BacktestConfig cost translation."""
+    funding = require_funding_for_config(config, funding)
     costs = config_to_kernel_costs(config)
     r, d, nt = eval_kernel(
         name, params, c, o, h, l,
@@ -522,6 +540,7 @@ def run_kernel_detailed(
     funding=None,
 ) -> DetailedKernelResult:
     """Run a kernel and return rich results with equity curve and risk metrics."""
+    funding = require_funding_for_config(config, funding)
     costs = config_to_kernel_costs(config)
     r, d, nt, eq, fpos, _ = eval_kernel_detailed(
         name, params, c, o, h, l,
@@ -686,6 +705,7 @@ def scan_all_kernels(
     if not _USE_RUST:
         raise RuntimeError(_RUST_REQUIRED_MSG)
 
+    funding = require_funding_for_config(config, funding)
     costs = config_to_kernel_costs(config)
     sb = costs["sb"]
     ss_ = costs["ss"]

@@ -6,9 +6,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from quant_framework.backtest.api import _normalize_multi_data
 from quant_framework.backtest.config import BacktestConfig
 from quant_framework.backtest.kernel_common import config_to_kernel_costs
-from quant_framework.backtest.kernels import eval_kernel_detailed
+from quant_framework.backtest.kernels import eval_kernel_detailed, run_kernel
+from quant_framework.backtest.robust_scan import _kernel_kwargs
 from quant_framework.data.funding_rates import FundingRateLoader
 from quant_framework.live.price_feed import BinanceFeed, BinanceCombinedFeed
 
@@ -146,3 +148,35 @@ class TestPerpEndpoints:
         assert "fstream.binance.com" in BinanceFeed.WS_BASE
         assert "fstream.binance.com" in BinanceCombinedFeed.STREAM_BASE
         assert BinanceFeed.REST_HOSTS[0].endswith("fapi.binance.com")
+
+
+class TestHistoricalFundingFailClosed:
+    def test_crypto_without_funding_array_raises(self):
+        c, o, h, l = _ma_path(n=40)
+        cfg = BacktestConfig.crypto(interval="4h", stop_loss_pct=0.4)
+        with pytest.raises(ValueError, match="funding"):
+            run_kernel("MA", (2, 5), c, o, h, l, cfg)
+
+    def test_normalize_keeps_every_symbol_and_its_funding(self):
+        n = 8
+        idx = pd.date_range("2024-01-01", periods=n, freq="4h", tz="UTC")
+
+        def frame(shift, rate):
+            close = np.linspace(100.0, 110.0, n) + shift
+            return pd.DataFrame({
+                "date": idx, "open": close, "high": close + 1, "low": close - 1,
+                "close": close, "volume": 1.0, "funding_rate": np.full(n, rate),
+            })
+
+        packed, symbols = _normalize_multi_data({"BTC": frame(0, 0.001), "ETH": frame(1, -0.002)})
+        assert symbols == ["BTC", "ETH"]
+        assert set(packed) == {"BTC", "ETH"}
+        assert packed["BTC"]["funding"][0] == pytest.approx(0.001)
+        assert packed["ETH"]["funding"][0] == pytest.approx(-0.002)
+
+    def test_funding_scale_changes_historical_charge(self):
+        costs = config_to_kernel_costs(BacktestConfig.crypto(interval="4h"))
+        costs = dict(costs)
+        costs["funding_scale"] = 2.0
+        kw = _kernel_kwargs(costs, np.array([0.001, 0.0]))
+        np.testing.assert_allclose(kw["funding"], [0.002, 0.0])

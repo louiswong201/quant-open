@@ -346,6 +346,9 @@ def performance_attribution(
     # Parameter factor: quick re-scan a small grid neighborhood and compare
     param_factor = 0.0
     try:
+        fr = data.get("funding")
+        if fr is not None and len(c) > recent_n:
+            fr = fr[-recent_n:]
         mini_result = scan_all_kernels(
             c[-recent_n:] if len(c) > recent_n else c,
             o[-recent_n:] if len(o) > recent_n else o,
@@ -353,6 +356,7 @@ def performance_attribution(
             l[-recent_n:] if len(l) > recent_n else l,
             config,
             strategies=[strategy],
+            funding=fr,
         )
         if strategy in mini_result:
             best_ret = mini_result[strategy].get("ret", 0)
